@@ -103,6 +103,30 @@ reported corrupt packets on another playlist. A larger probe lets some files
 proceed, but it does not resolve all failures. These outputs need further
 investigation before the workflow can be considered complete for these discs.
 
+### Playlist triage and packet diagnosis — next milestone
+
+- **Playlist triage.** Keep the `bluray-diagnose` recommendations advisory.
+  Require evidence that libbluray resolves duplicate candidates to the same
+  effective playlist, including when it falls back to a backup MPLS. Send
+  conflicting evidence, short items, loops, and overlapping playlists for
+  review. Keep meaningful extras and alternate cuts on the processing list.
+- **Packet diagnosis.** Anchor each authored clip occurrence by byte or packet
+  position so repeated clips and clock resets remain distinguishable. Verify
+  coverage of the authored clips and expected streams before calling a probe
+  complete. Use ordered packet evidence per PID to tie a symptom to the
+  affected clip occurrence. Mark incomplete or ambiguous comparisons as
+  unresolved.
+- **Regression coverage.** Test identical primary MPLS files with divergent
+  backups, repeated clips with clock resets, and truncated reads. Test a disc
+  containing only short titles and report rejection by the pinned FFmpeg
+  build's 180-second title filter as a reader limitation.
+
+Real-disc validation is pending. Review one conventional readable disc with a
+multi-clip playlist and one documented failing disc. Record playlist decisions
+and reasons, including which meaningful extras or alternate cuts to retain.
+For a meaningful failing playlist, record the exact extraction command and
+packet evidence at the affected clip boundary.
+
 ### Elegant Angel discs — observations
 
 Tests of *Curvy Girls 3* and *Asa Akira Is Insatiable*, identified as Elegant
@@ -132,11 +156,12 @@ Playlists 00003, 00004, and 00012 fail their timestamp retries on backwards
 video DTS. Playlist numbers and clip IDs therefore cannot identify these
 patterns reliably across releases.
 
-Next, extend lossless boundary handling to other playlist layouts and dynamic
-stream changes, then re-extract and check video and audio continuity. Test
-alternate angles, branching, additional codecs, and a representative ISO
-before claiming support. Blu-ray menu extraction and interactive navigation
-remain separate follow-up work.
+Use the validated diagnostic evidence to choose the first extraction fix.
+Re-extract the affected playlist and verify video and audio continuity.
+Broader work includes lossless boundary handling for other playlist layouts
+and dynamic stream changes. Test alternate angles, branching, additional
+codecs, and a representative ISO before claiming support. Blu-ray menu
+extraction and interactive navigation remain follow-up work.
 
 ## Format backlog
 
