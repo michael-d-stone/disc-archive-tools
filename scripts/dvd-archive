@@ -5,6 +5,7 @@
 import argparse
 import fcntl
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import math
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -397,6 +399,103 @@ def write_receipt(path, identity, checksum, check=None, comparison=None):
     atomic_json(receipt_path(path), receipt)
 
 
+# Each item keeps all attempts in one log, including chapter recovery.
+_ffmpeg_context = ContextVar("dvd_ffmpeg_context", default=None)
+
+
+def extraction_note(message):
+    context = _ffmpeg_context.get()
+    if context:
+        with context[0].open("a", encoding="utf-8") as transcript:
+            transcript.write(message + "\n")
+    print(message, file=sys.stderr, flush=True)
+
+
+def run_extraction_ffmpeg(command, check=True, stderr=None):
+    context = _ffmpeg_context.get()
+    if context is None:
+        return subprocess.run(command, check=check, stderr=stderr)
+    log, label, duration = context
+    progress = Progress()
+    with log.open("a", encoding="utf-8") as transcript:
+        transcript.write(f"=== FFmpeg command ===\n{shlex.join(command)}\n")
+        transcript.flush()
+        if not progress.interactive:
+            print(f"{label}: FFmpeg started; writing {log}", file=sys.stderr, flush=True)
+            with tempfile.TemporaryFile(mode="w+") as captured:
+                try:
+                    result = subprocess.run(command, check=check, stderr=captured,
+                                            stdout=transcript)
+                except subprocess.CalledProcessError:
+                    print(f"{label}: FFmpeg failed; see {log}", file=sys.stderr, flush=True)
+                    raise
+                finally:
+                    captured.seek(0)
+                    data = captured.read()
+                    transcript.write(data)
+                    if stderr is not None:
+                        stderr.write(data)
+            print(f"{label}: FFmpeg completed", file=sys.stderr, flush=True)
+            return result
+        read_fd, write_fd = os.pipe()
+        command = command.copy()
+        command[command.index("-nostdin") + 1:command.index("-nostdin") + 1] = [
+            "-nostats", "-progress", f"pipe:{write_fd}"]
+        try:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       pass_fds=(write_fd,))
+        finally:
+            os.close(write_fd)
+        state = {"position": 0.0, "speed": ""}
+        pending = b""
+        descriptors = [process.stdout.fileno(), process.stderr.fileno(), read_fd]
+        try:
+            while descriptors:
+                ready, _, _ = select.select(descriptors, [], [])
+                for descriptor in ready:
+                    data = os.read(descriptor, 8192)
+                    if not data:
+                        descriptors.remove(descriptor)
+                        continue
+                    if descriptor == read_fd:
+                        pending += data
+                        lines = pending.split(b"\n")
+                        pending = lines.pop()
+                        for line in lines:
+                            key, _, value = line.decode("utf-8", "replace").partition("=")
+                            if key in ("out_time_us", "out_time_ms"):
+                                try:
+                                    state["position"] = int(value) / 1_000_000
+                                except ValueError:
+                                    pass
+                            elif key == "speed":
+                                state["speed"] = value
+                    else:
+                        decoded = data.decode("utf-8", "replace")
+                        transcript.write(decoded)
+                        transcript.flush()
+                        if descriptor == process.stderr.fileno() and stderr is not None:
+                            stderr.write(decoded)
+                        progress.clear()
+                        sys.stderr.write(decoded)
+                        sys.stderr.flush()
+                    if duration:
+                        progress.playlist(label, state["position"], duration, state["speed"])
+                    else:
+                        progress.active = True
+                        progress.show(f"{label}: {format_time(state['position'])}  {state['speed']}")
+        finally:
+            os.close(read_fd)
+            process.stdout.close()
+            process.stderr.close()
+        result = subprocess.CompletedProcess(command, process.wait())
+        progress.clear()
+        print(f"{label}: FFmpeg {'completed' if not result.returncode else 'failed'}", file=sys.stderr)
+        if check and result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, command)
+        return result
+
+
 def remux_dvd(source, options, destination):
     input_args = ["-f", "dvdvideo", *options]
     streams = probe_dvd_streams(source, input_args)
@@ -409,7 +508,7 @@ def remux_dvd(source, options, destination):
             "-map", "0", *codecs, "-f", "matroska", str(destination)]
     with tempfile.TemporaryFile(mode="w+") as errors:
         try:
-            subprocess.run([FFMPEG, "-nostdin", "-xerror", *args], check=True, stderr=errors)
+            run_extraction_ffmpeg([FFMPEG, "-nostdin", "-xerror", *args], check=True, stderr=errors)
         except subprocess.CalledProcessError:
             errors.seek(0)
             diagnostic = errors.read()
@@ -427,21 +526,21 @@ def remux_dvd(source, options, destination):
             if any(stream.get("codec_type") == "audio" for stream in streams):
                 filters.extend(["-bsf:a", expression])
             clock_args[-3:-3] = filters
-            print("Retrying with explicit 33-bit MPEG clock unwrapping; "
-                  "output must pass source comparison.", file=sys.stderr)
+            extraction_note("Retrying with explicit 33-bit MPEG clock unwrapping; "
+                            "output must pass source comparison.")
             try:
                 with tempfile.TemporaryFile(mode="w+") as clock_errors:
-                    subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-xerror",
+                    run_extraction_ffmpeg([FFMPEG, "-nostdin", "-v", "error", "-xerror",
                                     "-copyts", "-start_at_zero", *clock_args],
                                    check=True, stderr=clock_errors)
                 return
             except subprocess.CalledProcessError:
                 pass
-            print("Clock unwrapping did not resolve the timestamp failure; "
-                  "retrying with FFmpeg timestamp correction.", file=sys.stderr)
+            extraction_note("Clock unwrapping did not resolve the timestamp failure; "
+                            "retrying with FFmpeg timestamp correction.")
             with tempfile.TemporaryFile(mode="w+") as retry_errors:
                 try:
-                    subprocess.run([FFMPEG, "-nostdin", "-v", "error", *args],
+                    run_extraction_ffmpeg([FFMPEG, "-nostdin", "-v", "error", *args],
                                    check=True, stderr=retry_errors)
                 except subprocess.CalledProcessError:
                     retry_errors.seek(0)
@@ -457,8 +556,9 @@ def remux_dvd(source, options, destination):
             if unexpected:
                 raise ValueError("FFmpeg retry reported errors: " + "\n".join(unexpected))
         else:
-            errors.seek(0)
-            print(errors.read(), file=sys.stderr, end="")
+            if _ffmpeg_context.get() is None:
+                errors.seek(0)
+                print(errors.read(), file=sys.stderr, end="")
 
 
 def packet_counts(path):
@@ -508,7 +608,7 @@ def recover_chapters(source, title, destination):
         (work / "chapters.ffconcat").write_text("\n".join(concat) + "\n")
         (work / "chapters.ffmetadata").write_text("\n".join(metadata) + "\n")
         try:
-            subprocess.run([FFMPEG, "-nostdin", "-xerror", "-abort_on", "empty_output", "-y",
+            run_extraction_ffmpeg([FFMPEG, "-nostdin", "-xerror", "-abort_on", "empty_output", "-y",
                             "-f", "concat", "-i", str(work / "chapters.ffconcat"),
                             "-f", "ffmetadata", "-i", str(work / "chapters.ffmetadata"),
                             "-map", "0", "-map_chapters", "1", "-c", "copy",
@@ -1224,13 +1324,18 @@ def extract(source, out, kind, prefix=""):
             temp_fd, temp_name = tempfile.mkstemp(prefix=f".{name}.", suffix=".part", dir=out)
             os.close(temp_fd)
             temporary = Path(temp_name)
+            logs = out.parent / "logs"
+            logs.mkdir(parents=True, exist_ok=True)
+            log = logs / f"{Path(name).stem}.log"
+            log.write_text("", encoding="utf-8")
+            token = _ffmpeg_context.set((log, name, title[1] if title else None))
             try:
                 remux_dvd(source, options, temporary)
                 observed = probe(temporary)
                 check = completeness(title, observed) if title else None
                 recovered = False
                 if check and "error" in check and len(title[2]) > 1:
-                    print(f"{name}: {check['error']}. Retrying by chapter.", file=sys.stderr)
+                    extraction_note(f"{name}: {check['error']}. Retrying by chapter.")
                     recover_chapters(source, title, temporary)
                     recovered = True
                     check = completeness(title, probe(temporary))
@@ -1241,7 +1346,7 @@ def extract(source, out, kind, prefix=""):
                 except SourceComparisonError:
                     if not title or len(title[2]) <= 1 or recovered:
                         raise
-                    print(f"{name}: source comparison failed. Retrying by chapter.", file=sys.stderr)
+                    extraction_note(f"{name}: source comparison failed. Retrying by chapter.")
                     recover_chapters(source, title, temporary)
                     check = completeness(title, probe(temporary))
                     if "error" in check:
@@ -1256,6 +1361,7 @@ def extract(source, out, kind, prefix=""):
                 for warning in (check or {}).get("warnings", []) + comparison.get("warnings", []):
                     print(f"Warning: {path}: {warning}", file=sys.stderr)
             finally:
+                _ffmpeg_context.reset(token)
                 temporary.unlink(missing_ok=True)
     finally:
         os.close(fd)

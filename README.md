@@ -187,6 +187,12 @@ dvd-extract "/path/to/disc.iso" "/path/to/output"
 
 `dvd-extract` extracts all authored DVD titles and playable menu content to Matroska (`.mkv`) files. DVD LPCM audio is converted losslessly to Matroska-compatible PCM. All other streams are copied.
 
+In a terminal, source fingerprinting shows byte progress and title and menu
+extraction show live FFmpeg diagnostics and a progress meter. Menu durations
+are not always known, so their meter shows elapsed media time. Each item's
+commands and diagnostics, including retries, are saved under `OUTPUT/logs`.
+When output is redirected, concise status lines replace the live display.
+
 After extraction, the output is verified with `ffprobe` and a `manifest.json` file is created describing the extracted files. Later verification runs preserve that original and write a new `verified-YYYY-MM-DD-HHMMSS-UTC.json` file in the output directory, with a numeric suffix if needed. The command prints the result path, including for failed checks.
 
 An interrupted extraction can be run again. Files are skipped only when a completion receipt matches the DVD source fingerprint and output SHA-256 checksum, and a fresh source comparison passes. Missing, changed, or unreceipted files are extracted again. Each extraction writes a temporary file and publishes the final MKV only after FFmpeg succeeds, the result can be probed, and its media matches the DVD source. Title checks also compare the MKV runtime and chapter count against the authored DVD metadata. A single-chapter title may use the whole MKV as its implicit chapter. When the whole-title read returns an incomplete multi-chapter MKV, extraction retries with bounded chapter reads and checks packet counts across the join. Existing archives without receipts must be re-extracted.

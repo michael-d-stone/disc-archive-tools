@@ -69,6 +69,39 @@ class ArchiveTests(unittest.TestCase):
             disc, archive.Progress(status, interactive=False)))
         self.assertIn("8 B / 8 B", status.getvalue())
 
+    def test_extraction_logs_commands_and_redirects_diagnostics(self):
+        def ffmpeg(command, **kwargs):
+            kwargs["stderr"].write("FFmpeg diagnostic\n")
+            return self.fake_ffmpeg(command, **kwargs)
+
+        status = io.StringIO()
+        with contextlib.redirect_stderr(status):
+            self.extract(ffmpeg)
+        log = (self.out / "logs" / "title_001.log").read_text()
+        self.assertIn("=== FFmpeg command ===", log)
+        self.assertIn("FFmpeg diagnostic", log)
+        self.assertIn("FFmpeg started", status.getvalue())
+        self.assertNotIn("FFmpeg diagnostic", status.getvalue())
+        self.assertNotIn("\x1b", status.getvalue())
+
+    def test_timestamp_retry_keeps_all_attempts_in_item_log(self):
+        attempts = []
+
+        def ffmpeg(command, **kwargs):
+            attempts.append(command)
+            if len(attempts) == 1:
+                kwargs["stderr"].write("Non-monotonic DTS\n")
+                raise subprocess.CalledProcessError(1, command)
+            return self.fake_ffmpeg(command, **kwargs)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.extract(ffmpeg)
+        log = (self.out / "logs" / "title_001.log").read_text()
+        self.assertEqual(log.count("=== FFmpeg command ==="), 2)
+        self.assertIn("Non-monotonic DTS", log)
+        self.assertIn("Retrying with explicit 33-bit MPEG clock unwrapping", log)
+        self.assertIn("-copyts", log)
+
     def test_prefix_normalization_and_persistent_legacy_choice(self):
         iso = self.root / 'Home Alone:  Disc 1.ISO'
         iso.touch()
