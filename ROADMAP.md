@@ -102,25 +102,28 @@ reported corrupt packets on another playlist. A larger probe lets some files
 proceed, but it does not resolve all failures. These outputs need further
 investigation before the workflow can be considered complete for these discs.
 
-### Playlist triage and packet diagnosis — next milestone
+### Playlist triage — implemented
 
-- **Playlist triage.** Keep the `bluray-diagnose` recommendations advisory.
-  Require evidence that libbluray resolves duplicate candidates to the same
-  effective playlist, including when it falls back to a backup MPLS. Send
-  conflicting evidence, short items, loops, and overlapping playlists for
-  review. Keep meaningful extras and alternate cuts on the processing list.
+`bluray-diagnose` uses libbluray's effective playlist metadata and flags
+possible duplicates, loops, short items, and overlaps for review.
+On *Smokey and the Bandit*, review flagged looping playlists 00000 and 00013
+and showed 00801 as a possible duplicate of the feature with fewer chapters.
+Regression coverage includes identical unreadable primary MPLS files with
+divergent readable backups.
+
+### Packet diagnosis — next milestone
+
 - **Packet diagnosis.** Anchor each authored clip occurrence by byte or packet
   position so repeated clips and clock resets remain distinguishable. Verify
   coverage of the authored clips and expected streams before calling a probe
   complete. Use ordered packet evidence per PID to tie a symptom to the
   affected clip occurrence. Mark incomplete or ambiguous comparisons as
   unresolved.
-- **Regression coverage.** Test identical primary MPLS files with divergent
-  backups, repeated clips with clock resets, and truncated reads. Test a disc
-  containing only short titles and report rejection by the pinned FFmpeg
-  build's 180-second title filter as a reader limitation.
+- **Regression coverage.** Test repeated clips with clock resets and truncated
+  reads. Test a disc containing only short titles and report rejection by the
+  pinned FFmpeg build's 180-second title filter as a reader limitation.
 
-Real-disc validation is pending. Review one conventional readable disc with a
+Real-disc packet diagnosis is pending. Review one conventional readable disc with a
 multi-clip playlist and one documented failing disc. Record playlist decisions
 and reasons, including which meaningful extras or alternate cuts to retain.
 For a meaningful failing playlist, record the exact extraction command and

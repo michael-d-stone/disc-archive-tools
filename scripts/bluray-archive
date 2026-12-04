@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Extract and verify authored Blu-ray playlists."""
 import argparse
+from collections import defaultdict
 import fcntl
 import hashlib
 from contextlib import ExitStack
-from itertools import zip_longest
+from itertools import groupby, zip_longest
 import json
 import math
 import os
@@ -111,9 +112,23 @@ def digest_with_progress(path, progress, processed, total, label=None):
     return result.hexdigest(), processed
 
 
-def source_details(source, progress=None):
+def resolve_source(source):
     source = source.resolve(strict=True)
     if source.is_file():
+        return source, None
+    if source.is_dir() and source.name.upper() == "BDMV":
+        return source.parent, source
+    if not source.is_dir():
+        raise ValueError("Blu-ray source must be a readable ISO or directory")
+    matches = [p for p in source.iterdir() if p.is_dir() and p.name.upper() == "BDMV"]
+    if len(matches) != 1:
+        raise ValueError("Blu-ray directory must contain exactly one BDMV directory")
+    return source, matches[0]
+
+
+def source_details(source, progress=None):
+    source, bdmv = resolve_source(source)
+    if bdmv is None:
         if progress is None:
             return source, {"type": "file", "sha256": digest(source)}
         total = source.stat().st_size
@@ -121,14 +136,6 @@ def source_details(source, progress=None):
         checksum, processed = digest_with_progress(source, progress, 0, total)
         progress.fingerprint(processed, total, source.name, final=True)
         return source, {"type": "file", "sha256": checksum}
-    if source.name.upper() == "BDMV":
-        bdmv = source
-        source = source.parent
-    else:
-        matches = [p for p in source.iterdir() if p.is_dir() and p.name.upper() == "BDMV"]
-        if len(matches) != 1:
-            raise ValueError("Blu-ray directory must contain exactly one BDMV directory")
-        bdmv = matches[0]
     paths = []
     for path in sorted(bdmv.rglob("*")):
         if path.is_symlink():
@@ -272,6 +279,96 @@ def inventory(source):
         if files != set(result):
             raise ValueError(f"libbluray inventory differs from MPLS files: missing {sorted(files - set(result))}, unexpected {sorted(set(result) - files)}")
     return result, data["menus"]
+
+
+def clip_range(clip):
+    return clip["id"], clip["in"], clip["out"]
+
+
+def playlist_review(playlists):
+    """Compare the effective playlist data returned by libbluray."""
+    notes = {number: [] for number in playlists}
+    layouts = defaultdict(list)
+    ranges = defaultdict(set)
+    for number, playlist in sorted(playlists.items()):
+        if playlist["duration"] < 180:
+            notes[number].append("Short playlist (under 3 minutes); review as a possible extra or menu item.")
+        layout = tuple(map(clip_range, playlist["clips"]))
+        if layout:
+            layouts[layout].append(number)
+        for (clip, start, end), occurrences in groupby(layout):
+            count = sum(1 for _ in occurrences)
+            if count > 1:
+                notes[number].append(
+                    f"Repeated segment: clip {clip}, {start:.3f}–{end:.3f}s "
+                    f"({end - start:.3f}s), repeated {count} times in a row.")
+            if end > start:
+                ranges[clip].add((start, end, number))
+
+    duplicates = {}
+    for numbers in layouts.values():
+        if len(numbers) < 2:
+            continue
+        matches = defaultdict(list)
+        for number in numbers:
+            playlist = playlists[number]
+            signature = (playlist["duration"], playlist["angles"],
+                         json.dumps(playlist["clips"], sort_keys=True))
+            matches[signature].append(number)
+        if len(matches) > 1:
+            for number in numbers:
+                notes[number].append(
+                    "Shared clip layout with differing duration, angle, or stream evidence; match unresolved.")
+        for group in matches.values():
+            if len(group) < 2:
+                continue
+            preferred = min(group, key=lambda n: (-len(playlists[n]["chapters"]), n))
+            reference = playlists[preferred]
+            if reference["angles"] != 1 or any(
+                    clip[field] for clip in reference["clips"]
+                    for field in ("still_mode", "interactive_graphics", "secondary_audio", "secondary_video")):
+                for number in group:
+                    notes[number].append(
+                        "Matching clip data has angle, still, or secondary/interactive stream details "
+                        "that the inventory cannot fully compare; match unresolved.")
+                continue
+            for number in group:
+                duplicates[number] = preferred
+                if number != preferred:
+                    marks = playlists[number]["chapters"]
+                    reference_marks = reference["chapters"]
+                    difference = ("same chapter marks" if marks == reference_marks else
+                                  f"different chapter marks ({len(marks)} vs {len(reference_marks)})")
+                    notes[number].append(
+                        f"Possible duplicate of {preferred:05d}: matching libbluray clip ranges "
+                        f"and streams; {difference}.")
+
+    overlaps = defaultdict(set)
+    for intervals in ranges.values():
+        active = []
+        for start, end, number in sorted(intervals):
+            active = [(stop, other) for stop, other in active if stop > start]
+            for _, other in active:
+                if other != number and duplicates.get(other, other) != duplicates.get(number, number):
+                    overlaps[number].add(other)
+                    overlaps[other].add(number)
+            active.append((end, number))
+    for number, others in overlaps.items():
+        numbers = ", ".join(f"{other:05d}" for other in sorted(others))
+        notes[number].append(f"Overlapping clip ranges with {numbers}; review for extras or alternate cuts.")
+    return notes
+
+
+def diagnose(source):
+    playlists, _ = inventory(source)
+    notes = playlist_review(playlists)
+    print("Blu-ray playlist review (advisory)")
+    for number, playlist in sorted(playlists.items()):
+        print(f"{number:05d}  {format_time(playlist['duration'])}  "
+              f"{len(playlist['chapters'])} chapter marks")
+        for note in notes[number]:
+            print(f"  {note}")
+    return 0
 
 
 def expected_streams(playlist):
@@ -663,11 +760,15 @@ def verify_locked(source, root, identity, playlists, menus, prefix=""):
 
 def main(mode):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--name", help="disc name used as the filename prefix")
     parser.add_argument("source")
-    parser.add_argument("output", nargs="?" if mode != "verify" else None, default="bluray-extract")
+    if mode != "diagnose":
+        parser.add_argument("--name", help="disc name used as the filename prefix")
+        parser.add_argument("output", nargs="?" if mode != "verify" else None, default="bluray-extract")
     parsed = parser.parse_args()
     try:
+        if mode == "diagnose":
+            source, _ = resolve_source(Path(parsed.source))
+            return diagnose(source)
         source, identity = source_details(Path(parsed.source), Progress())
         playlists, menus = inventory(source)
         out = Path(parsed.output).resolve()

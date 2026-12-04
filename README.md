@@ -129,6 +129,11 @@ output directory is `bluray-extract/`. Verification preserves the first
 manifest and writes timestamped results on later runs. Each verification reads
 the original source and hashes the ISO or all files in `BDMV`.
 
+To review playlists before extracting, run `bluray-diagnose SOURCE`. It
+lists runtimes, chapter counts, repeated segments, overlapping clip ranges,
+short items, and possible duplicates. Its findings are advisory. A short or
+overlapping playlist can still be an extra or alternate cut you want to keep.
+
 The playlist metadata comes from libbluray. Authored chapter marks are written
 to the MKV and checked alongside runtime, stream inventory, packet timestamps,
 and checksums. For a supported two-clip timestamp-wrap case, extraction retries

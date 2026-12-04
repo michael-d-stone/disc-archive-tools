@@ -5,7 +5,10 @@ import io
 import json
 from pathlib import Path
 import runpy
+import shutil
+from struct import pack
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +20,20 @@ verify = module["verify"]
 completeness = module["completeness"]
 source_details = module["source_details"]
 globals_ = extract.__globals__
+
+
+def synthetic_mpls(clip_id):
+    # One 10-second play item, one video stream, and a chapter at the start.
+    def block(data, width=4):
+        return len(data).to_bytes(width, "big") + data
+
+    stream_table = block(b"\x00\x00\x01" + bytes(11) + b"\x03\x01\x10\x11\x02\x1b\x61", 2)
+    item = clip_id.encode("ascii") + b"M2TS" + pack(">HBII", 1, 0, 0, 450000) + bytes(12)
+    application = block(bytes(14))
+    playlist = block(pack(">HHH", 0, 1, 0) + block(item + stream_table, 2))
+    marks = block(pack(">HBBHIHI", 1, 0, 1, 0, 0, 0xffff, 0))
+    return (b"MPLS0200" + pack(">II", 40 + len(application), 40 + len(application) + len(playlist))
+            + bytes(24) + application + playlist + marks)
 
 
 class BluRayTests(unittest.TestCase):
@@ -143,6 +160,51 @@ class BluRayTests(unittest.TestCase):
             _, report = self.verify({1: self.playlist})
         failed = next(entry for entry in report["files"] if entry["playlist"] == 1)
         self.assertIn("FFmpeg failed", failed["extraction_error"])
+
+    def test_playlist_review_distinguishes_repeat_match_and_overlap(self):
+        clip = dict(self.playlist["clips"][0], start=0, **{"in": 0, "out": 10})
+        playlists = {
+            1: dict(self.playlist, clips=[clip]),
+            2: dict(self.playlist, chapters=[0], clips=[clip]),
+            3: dict(self.playlist, duration=30, clips=[dict(clip, start=t) for t in (0, 10, 20)]),
+            4: dict(self.playlist, clips=[dict(clip, **{"in": 5, "out": 15})]),
+            5: dict(self.playlist, clips=[dict(clip, **{"in": 10, "out": 20})]),
+        }
+        notes = {n: " ".join(messages) for n, messages in module["playlist_review"](playlists).items()}
+        self.assertIn("Possible duplicate of 00001", notes[2])
+        self.assertIn("different chapter marks (1 vs 2)", notes[2])
+        self.assertIn("repeated 3 times", notes[3])
+        self.assertIn("Short playlist", notes[4])
+        self.assertIn("Overlapping clip ranges with 00001, 00002, 00003, 00005", notes[4])
+        self.assertNotIn("Possible duplicate", notes[4])
+        self.assertIn("Overlapping clip ranges with 00004;", notes[5])
+
+    def test_diagnose_uses_effective_backups_and_does_not_fingerprint(self):
+        cc = shutil.which("cc")
+        if not cc or not all(Path("/usr/include", header).is_file() for header in
+                             ("libbluray/bluray.h", "udfread/udfread.h")):
+            self.skipTest("C compiler, libbluray, and libudfread headers required")
+        helper = self.root / "bluray-info"
+        subprocess.run([cc, str(BLURAY.parent.parent / "src/bluray_info.c"),
+                        "-o", str(helper), "-lbluray", "-ludfread"], check=True)
+        bdmv = self.root / "BDMV"
+        primary = bdmv / "PLAYLIST"
+        backup = bdmv / "BACKUP/PLAYLIST"
+        primary.mkdir(parents=True)
+        backup.mkdir(parents=True)
+        for number in ("00001", "00002"):
+            (primary / f"{number}.mpls").write_bytes(b"identical unreadable primary")
+            (backup / f"{number}.mpls").write_bytes(synthetic_mpls(number))
+        with patch.dict(globals_, {"info_tool": lambda: str(helper),
+                                   "source_details": lambda *_: self.fail("Unexpected fingerprint")}), \
+             patch.object(sys, "argv", ["bluray-diagnose", str(bdmv)]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(module["main"]("diagnose"), 0)
+            self.assertIn("00001  0:00:10", output.getvalue())
+            self.assertIn("00002  0:00:10", output.getvalue())
+            self.assertNotIn("Possible duplicate", output.getvalue())
+            playlists, _ = module["inventory"](self.root)
+            self.assertEqual([playlists[n]["clips"][0]["id"] for n in (1, 2)], ["00001", "00002"])
 
     def test_authored_language_and_stream_pids_are_preserved(self):
         audio = {"type": "audio", "pid": 4352, "coding": 129, "language": "eng"}
