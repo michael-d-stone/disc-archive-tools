@@ -53,6 +53,22 @@ class ArchiveTests(unittest.TestCase):
              patch.object(archive, 'probe', return_value=self.media):
             archive.extract(self.source, self.titles, 'title')
 
+    def test_fingerprint_progress_preserves_iso_and_directory_identity(self):
+        quiet = archive.source_identity(self.source)
+        status = io.StringIO()
+        self.assertEqual(quiet, archive.source_identity(
+            self.source, archive.Progress(status, interactive=False)))
+        self.assertIn("100.0%", status.getvalue())
+        disc = self.root / "disc"
+        video = disc / "VIDEO_TS"
+        video.mkdir(parents=True)
+        (video / "VIDEO_TS.IFO").write_bytes(b"ifo")
+        (video / "VTS_01_1.VOB").write_bytes(b"media")
+        status = io.StringIO()
+        self.assertEqual(archive.source_identity(disc), archive.source_identity(
+            disc, archive.Progress(status, interactive=False)))
+        self.assertIn("8 B / 8 B", status.getvalue())
+
     def test_prefix_normalization_and_persistent_legacy_choice(self):
         iso = self.root / 'Home Alone:  Disc 1.ISO'
         iso.touch()

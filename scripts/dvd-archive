@@ -31,10 +31,89 @@ def digest(path):
     return result.hexdigest()
 
 
-def source_identity(source):
+def format_bytes(value):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+
+
+def format_time(seconds):
+    seconds = max(0, int(seconds))
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:d}:{minutes:02d}:{seconds:02d}"
+
+
+class Progress:
+    """Adaptive terminal status for source fingerprints and FFmpeg work."""
+    frames = ("⌛", "⏳")
+
+    def __init__(self, stream=None, interactive=None):
+        self.stream = stream or sys.stderr
+        self.interactive = (self.stream.isatty() if interactive is None else interactive)
+        self.active = False
+        self.count = 0
+        self.last_percent = None
+
+    def show(self, message, final=False):
+        if self.interactive:
+            prefix = "✓" if final else self.frames[self.count % len(self.frames)]
+            self.count += 1
+            end = "\n" if final else ""
+            self.stream.write(f"\r\033[2K{prefix} {message}{end}")
+            self.stream.flush()
+        else:
+            self.stream.write(f"{message}\n")
+            self.stream.flush()
+
+    def clear(self):
+        if self.interactive and self.active:
+            self.stream.write("\r\033[2K")
+            self.stream.flush()
+        self.active = False
+
+    def fingerprint(self, processed, total, path, final=False):
+        percent = 100 if not total else min(100, processed * 100 / total)
+        if (not self.interactive and not final and self.last_percent is not None
+                and percent < self.last_percent + 5):
+            return
+        self.last_percent = percent
+        self.active = not final
+        self.show(f"Fingerprinting {percent:5.1f}%  {format_bytes(processed)} / "
+                  f"{format_bytes(total)}  {path}", final=final)
+
+    def playlist(self, label, position, duration, speed="", final=False):
+        if final:
+            position = duration
+        percent = 100 if not duration else min(100, position * 100 / duration)
+        suffix = f"  {speed}" if speed else ""
+        self.active = not final
+        self.show(f"{label}: {format_time(position)} / {format_time(duration)} "
+                  f"({percent:5.1f}%){suffix}", final=final)
+
+
+def digest_with_progress(path, progress, processed, total, label=None):
+    result = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            result.update(block)
+            processed += len(block)
+            progress.fingerprint(processed, total, label or path.name)
+    return result.hexdigest(), processed
+
+
+
+def source_identity(source, progress=None):
     source = source.resolve(strict=True)
     if source.is_file():
-        return {"type": "file", "sha256": digest(source)}
+        if progress is None:
+            return {"type": "file", "sha256": digest(source)}
+        total = source.stat().st_size
+        progress.fingerprint(0, total, source.name)
+        checksum, processed = digest_with_progress(source, progress, 0, total)
+        progress.fingerprint(processed, total, source.name, final=True)
+        return {"type": "file", "sha256": checksum}
     # Accept either a DVD directory or VIDEO_TS itself. Ignore unrelated files
     # (including extraction outputs) so placing output beside VIDEO_TS is safe.
     candidates = [source] if source.name.upper() == "VIDEO_TS" else [
@@ -47,9 +126,19 @@ def source_identity(source):
                    key=lambda p: p.name)
     if not files:
         raise ValueError("No DVD files found in VIDEO_TS")
-    return {"type": "directory", "files": [
-        {"file": p.name, "sha256": digest(p)} for p in files
-    ]}
+    if progress is None:
+        return {"type": "directory", "files": [
+            {"file": p.name, "sha256": digest(p)} for p in files
+        ]}
+    total = sum(p.stat().st_size for p in files)
+    processed = 0
+    records = []
+    progress.fingerprint(0, total, files[0].name)
+    for path in files:
+        checksum, processed = digest_with_progress(path, progress, processed, total)
+        records.append({"file": path.name, "sha256": checksum})
+    progress.fingerprint(processed, total, files[-1].name, final=True)
+    return {"type": "directory", "files": records}
 
 
 
@@ -1095,7 +1184,7 @@ def compare_dvd(source, options, output, title=None):
 
 
 def extract(source, out, kind, prefix=""):
-    identity = source_identity(source)
+    identity = source_identity(source, Progress())
     expected = inventory(source, kind)
     expected = {(menu_name(name, prefix, out) if kind == "menu" else prefixed_name(name, prefix)): item
                 for name, item in expected.items()}
@@ -1175,7 +1264,7 @@ def extract(source, out, kind, prefix=""):
 def verify(source, root, prefix=""):
     if not root.is_dir():
         raise ValueError(f"Not a directory: {root}")
-    identity = source_identity(source)
+    identity = source_identity(source, Progress())
     galleries = confirmed_galleries(source)
     trace_cache = {}
     expected = {}
