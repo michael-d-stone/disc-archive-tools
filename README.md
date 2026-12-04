@@ -22,12 +22,12 @@ Planned support includes:
 - DVD-Audio
 
 
-### Planned browser playback
+### Browser playback
 
-SlutTV will manage library metadata and embed a browser player for readable
-disc ISOs, with navigation through the original disc menus. See the
-[SlutTV ISO playback roadmap](ROADMAP.md#sluttv-iso-playback--planned) for
-milestones and browser compatibility targets.
+`disc-archive-tools` extracts and verifies disc content while preserving the
+source video stream. SlutTV handles browser playback and deinterlacing. See the
+[SlutTV playback roadmap](https://github.com/michael-d-stone/sluttv/blob/main/ROADMAP.md#interactive-dvd-playback)
+for plans to play readable DVD ISOs with their original menus.
 
 ## Building on Debian 12
 
