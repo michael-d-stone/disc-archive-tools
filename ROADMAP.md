@@ -106,8 +106,10 @@ investigation before the workflow can be considered complete for these discs.
 
 `bluray-diagnose` uses libbluray's effective playlist metadata and flags
 possible duplicates, loops, short items, and overlaps for review.
-On *Smokey and the Bandit*, review flagged looping playlists 00000 and 00013
-and showed 00801 as a possible duplicate of the feature with fewer chapters.
+`bluray-extract`, `bluray-title-extract`, and `bluray-verify` accept explicit
+playlist selections. On *Smokey and the Bandit*, review flagged looping
+playlists 00000 and 00013 and showed 00801 as a possible duplicate of the
+feature with fewer chapters. A staged recheck verified 00800 by itself.
 Regression coverage includes identical unreadable primary MPLS files with
 divergent readable backups.
 

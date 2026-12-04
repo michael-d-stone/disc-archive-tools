@@ -206,6 +206,48 @@ class BluRayTests(unittest.TestCase):
             playlists, _ = module["inventory"](self.root)
             self.assertEqual([playlists[n]["clips"][0]["id"] for n in (1, 2)], ["00001", "00002"])
 
+    def test_playlist_selection_limits_extraction_and_rechecks(self):
+        playlists = {n: dict(self.playlist, id=n) for n in (1, 2, 3, 4)}
+        titles = self.out / "titles"
+        titles.mkdir()
+        unselected = titles / "playlist_00001.mkv"
+        unselected.write_bytes(b"existing unselected title")
+        receipt = unselected.with_name(unselected.name + ".receipt.json")
+        receipt.write_bytes(b"existing unselected receipt")
+        with patch.dict(globals_, {"inventory": lambda _: (playlists, {}),
+                                   "probe": lambda path: self.media,
+                                   "check_packet_timestamps": lambda path: None}), \
+             patch.object(subprocess, "run", side_effect=self.ffmpeg) as ffmpeg:
+            args = ["bluray-extract", "--playlist", "00002", "--playlist", "3",
+                    str(self.source), str(self.out)]
+            with patch.object(sys, "argv", args):
+                self.assertEqual(module["main"]("extract"), 0)
+            calls = [call.args[0] for call in ffmpeg.call_args_list]
+            self.assertEqual([c[c.index("-playlist") + 1] for c in calls], ["2", "3"])
+            report = json.loads((self.out / "manifest.json").read_text())
+            self.assertEqual(report["selection"], {"selected": [2, 3], "unselected": [1, 4]})
+            self.assertEqual(report["summary"], {"files": 2, "verified": 2, "failed": 0})
+            (titles / "playlist_00002.mkv").unlink()
+            (titles / "playlist_99999.mkv").touch()
+            with patch.object(sys, "argv", ["bluray-verify", *args[1:]]):
+                self.assertEqual(module["main"]("verify"), 1)
+            later = next(self.out.glob("verified-*.json"))
+            entries = {Path(e["file"]).name: e for e in json.loads(later.read_text())["files"]}
+            self.assertEqual(entries["playlist_00002.mkv"]["error"], "Expected playlist output is missing")
+            self.assertIn("Unexpected file", entries["playlist_99999.mkv"]["error"])
+            self.assertEqual(ffmpeg.call_count, 2)
+        self.assertEqual(unselected.read_bytes(), b"existing unselected title")
+        self.assertEqual(receipt.read_bytes(), b"existing unselected receipt")
+
+    def test_unknown_playlist_leaves_output_absent(self):
+        out = self.root / "new-output"
+        args = ["bluray-title-extract", "--playlist", "00800", str(self.source), str(out)]
+        with patch.object(sys, "argv", args), contextlib.redirect_stderr(io.StringIO()) as error, \
+             patch.dict(globals_, {"inventory": lambda _: ({1: self.playlist}, {})}):
+            self.assertEqual(module["main"]("title-extract"), 1)
+        self.assertIn("absent from the source: 00800", error.getvalue())
+        self.assertFalse(out.exists())
+
     def test_authored_language_and_stream_pids_are_preserved(self):
         audio = {"type": "audio", "pid": 4352, "coding": 129, "language": "eng"}
         clip = dict(self.playlist["clips"][0], streams=self.playlist["clips"][0]["streams"] + [audio])

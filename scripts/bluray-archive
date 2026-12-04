@@ -690,24 +690,27 @@ def extract(source, root, identity, playlists, prefix=""):
     return failures
 
 
-def verify(source, root, identity, playlists, menus, prefix=""):
+def verify(source, root, identity, playlists, menus, prefix="", selection=None):
     titles = root / "titles"
     if not titles.is_dir():
-        return verify_locked(source, root, identity, playlists, menus, prefix)
+        return verify_locked(source, root, identity, playlists, menus, prefix, selection)
     fd = os.open(titles, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return verify_locked(source, root, identity, playlists, menus, prefix)
+        return verify_locked(source, root, identity, playlists, menus, prefix, selection)
     finally:
         os.close(fd)
 
 
-def verify_locked(source, root, identity, playlists, menus, prefix=""):
+def verify_locked(source, root, identity, playlists, menus, prefix="", selection=None):
     entries = []
     titles = root / "titles"
     actual = {p.name for p in titles.glob("*.mkv")} if titles.is_dir() else set()
     expected = {prefixed_name(f"playlist_{n:05d}.mkv", prefix): n for n in playlists}
-    for name in sorted(set(expected) | actual):
+    unselected = set()
+    if selection is not None:
+        unselected = {name for name, number in expected.items() if number not in selection}
+    for name in sorted((set(expected) | actual) - unselected):
         path = titles / name
         entry = {"file": f"titles/{name}", "verified": False}
         try:
@@ -753,9 +756,18 @@ def verify_locked(source, root, identity, playlists, menus, prefix=""):
                   "preservation": "not yet supported"},
               "files": entries, "summary": {"files": len(entries),
                                             "verified": len(entries) - failed, "failed": failed}}
+    if selection is not None:
+        report["selection"] = {"selected": sorted(selection),
+                               "unselected": sorted(set(playlists) - selection)}
     path = publish_manifest(root, report)
     print(f"Verification result: {path}")
     return int(bool(failed))
+
+
+def playlist_number(value):
+    if not re.fullmatch(r"[0-9]{1,5}", value):
+        raise argparse.ArgumentTypeError("expected a playlist number from 00000 to 99999")
+    return int(value)
 
 
 def main(mode):
@@ -763,30 +775,40 @@ def main(mode):
     parser.add_argument("source")
     if mode != "diagnose":
         parser.add_argument("--name", help="disc name used as the filename prefix")
+        parser.add_argument("--playlist", action="append", type=playlist_number, metavar="NUMBER",
+                            help="process only this playlist; repeat to select more than one")
         parser.add_argument("output", nargs="?" if mode != "verify" else None, default="bluray-extract")
     parsed = parser.parse_args()
     try:
+        source, bdmv = resolve_source(Path(parsed.source))
         if mode == "diagnose":
-            source, _ = resolve_source(Path(parsed.source))
             return diagnose(source)
-        source, identity = source_details(Path(parsed.source), Progress())
         playlists, menus = inventory(source)
+        selection = set(parsed.playlist) if parsed.playlist else None
+        if selection is not None:
+            unknown = selection - playlists.keys()
+            if unknown:
+                numbers = ", ".join(f"{number:05d}" for number in sorted(unknown))
+                raise ValueError(f"Playlist numbers absent from the source: {numbers}")
         out = Path(parsed.output).resolve()
         if mode == "verify" and not out.is_dir():
             raise ValueError(f"Not a directory: {out}")
-        if source.is_dir():
-            bdmv = next(p for p in source.iterdir() if p.is_dir() and p.name.upper() == "BDMV")
-            if out == bdmv or bdmv in out.parents:
-                raise ValueError("Output must be outside the source BDMV directory")
+        if bdmv is not None and (out == bdmv or bdmv in out.parents):
+            raise ValueError("Output must be outside the source BDMV directory")
+        _, identity = source_details(Path(parsed.source), Progress())
         out.mkdir(parents=True, exist_ok=True)
         print(f"Discovered {len(playlists)} playlists. Blu-ray menu preservation is not yet supported.", flush=True)
+        if selection is not None:
+            print(f"Selected {len(selection)} of {len(playlists)} playlists.", flush=True)
         prefix = archive_prefix(out / "titles", Path(parsed.source).resolve(), parsed.name,
                                 create=mode != "verify", kind="playlist")
         if mode == "verify":
-            return verify(source, out, identity, playlists, menus, prefix)
-        failures = extract(source, out, identity, playlists, prefix)
+            return verify(source, out, identity, playlists, menus, prefix, selection)
+        requested = (playlists if selection is None else
+                     {number: playlists[number] for number in selection})
+        failures = extract(source, out, identity, requested, prefix)
         if mode == "extract":
-            failures += verify(source, out, identity, playlists, menus, prefix)
+            failures += verify(source, out, identity, playlists, menus, prefix, selection)
         return int(bool(failures))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"Error: {exc}", file=sys.stderr)

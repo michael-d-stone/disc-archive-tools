@@ -134,6 +134,19 @@ lists runtimes, chapter counts, repeated segments, overlapping clip ranges,
 short items, and possible duplicates. Its findings are advisory. A short or
 overlapping playlist can still be an extra or alternate cut you want to keep.
 
+Use `--playlist` to select the numbers you want. Repeat the option to select
+more than one. Pass the same selection to a separate verification run:
+
+```bash
+bluray-diagnose "/path/to/disc-root"
+bluray-extract --playlist 00800 "/path/to/disc-root" "/path/to/output"
+bluray-verify --playlist 00800 "/path/to/disc-root" "/path/to/output"
+```
+
+`bluray-title-extract` accepts the same option. The verification report lists
+the selected and unselected playlists. Existing outputs for unselected
+playlists stay in the archive. Omit the option to process the full disc.
+
 The playlist metadata comes from libbluray. Authored chapter marks are written
 to the MKV and checked alongside runtime, stream inventory, packet timestamps,
 and checksums. For a supported two-clip timestamp-wrap case, extraction retries
