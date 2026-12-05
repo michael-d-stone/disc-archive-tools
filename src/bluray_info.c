@@ -10,6 +10,49 @@
 #include <udfread/udfread.h>
 #include <libbluray/bluray.h>
 
+static int read_without_padding(const char *source, const char *playlist)
+{
+    if (strlen(playlist) != 5 || strspn(playlist, "0123456789") != 5)
+        return 1;
+    BLURAY *bd = bd_open(source, NULL);
+    if (!bd)
+        return 1;
+    const BLURAY_DISC_INFO *disc = bd_get_disc_info(bd);
+    int status = 1;
+    if (!disc || !disc->bluray_detected || (disc->aacs_detected && !disc->aacs_handled)
+        || (disc->bdplus_detected && !disc->bdplus_handled)
+        || !bd_get_titles(bd, TITLES_ALL, 0) || bd_select_playlist(bd, atoi(playlist)) <= 0)
+        goto done;
+    bd_select_angle(bd, 0);
+    uint64_t size = bd_get_title_size(bd), bytes = 0, removed = 0;
+    unsigned char buffer[6144];
+    int n;
+    while ((n = bd_read(bd, buffer, sizeof(buffer))) > 0) {
+        if (n % 192)
+            goto done;
+        bytes += n;
+        for (int i = 0; i < n; i += 192) {
+            const unsigned char *packet = buffer + i;
+            if (packet[4] != 0x47)
+                goto done;
+            unsigned pid = ((packet[5] & 0x1f) << 8) | packet[6];
+            if (pid == 0x1fff)
+                removed++;
+            else if (fwrite(packet, 192, 1, stdout) != 1)
+                goto done;
+        }
+    }
+    if (n == 0 && size && bytes == size && bytes > removed * 192 && !fflush(stdout)) {
+        fprintf(stderr, "Read %"PRIu64" bytes and removed %"PRIu64" padding packets.\n", bytes, removed);
+        status = 0;
+    }
+done:
+    bd_close(bd);
+    if (status)
+        fputs("Incomplete or invalid Blu-ray transport stream\n", stderr);
+    return status;
+}
+
 static void streams(const BLURAY_STREAM_INFO *s, unsigned count, const char *type, int *comma)
 {
     for (unsigned i = 0; i < count; i++) {
@@ -68,8 +111,11 @@ static int image_playlists(const char *path, unsigned char *ids)
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "--read-without-padding"))
+        return read_without_padding(argv[3], argv[2]);
     if (argc != 2) {
-        fprintf(stderr, "Usage: bluray-info SOURCE\n");
+        fprintf(stderr, "Usage: bluray-info SOURCE\n"
+                        "       bluray-info --read-without-padding PLAYLIST SOURCE\n");
         return 1;
     }
     struct stat st;
