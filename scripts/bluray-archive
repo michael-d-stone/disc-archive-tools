@@ -231,14 +231,17 @@ def run_ffmpeg(command, log, label, duration, append=False):
                         buffers[descriptor] = lines.pop()
                         for line in lines:
                             event = parse_progress(line.decode("utf-8", "replace"), state)
-                            if event is not None:
-                                progress.playlist(label, state["position"], duration,
-                                                  state["speed"], final=event == "end")
+                            if event == "continue":
+                                progress.playlist(label, state["position"], duration, state["speed"])
         finally:
             os.close(read_fd)
             process.stdout.close()
         result = subprocess.CompletedProcess(progress_command, process.wait())
-    progress.playlist(label, state["position"], duration, state["speed"], final=True)
+    if result.returncode:
+        progress.clear()
+        print(f"{label}: FFmpeg failed ({result.returncode})", file=sys.stderr, flush=True)
+    else:
+        progress.playlist(label, state["position"], duration, state["speed"], final=True)
     return result
 
 
@@ -513,7 +516,7 @@ def boundary_correction(playlist, streams):
             "source_start_seconds": clips[0]["in"]}
 
 
-def compare_boundary_packets(source, number, output, streams, correction):
+def compare_boundary_packets(source, number, output, streams, correction, input_probe=()):
     """Compare all source packets, payload hashes and mapped timestamps."""
     ordered = sorted(streams, key=lambda key: ({"video": 0, "audio": 1}[key[0]], key[1]))
     counts = {}
@@ -522,7 +525,7 @@ def compare_boundary_packets(source, number, output, streams, correction):
         options = ["-show_packets", "-show_entries",
                    "packet=pts_time,dts_time,duration_time,data_hash",
                    "-show_data_hash", "sha256", "-of", "compact=p=0:nk=0"]
-        input_command = [FFPROBE, "-v", "error", "-playlist", str(number),
+        input_command = [FFPROBE, "-v", "error", *input_probe, "-playlist", str(number),
                          "-select_streams", f"i:0x{pid:x}", *options, "bluray:" + str(source)]
         output_command = [FFPROBE, "-v", "error", "-select_streams", selector, *options, str(output)]
         with ExitStack() as stack:
@@ -620,15 +623,16 @@ def extract(source, root, identity, playlists, prefix=""):
                                             f"language={language}"])
                         positions[kind] += 1
                     command.extend(["-f", "matroska", str(temp)])
+                    input_probe = []
                     result = run_ffmpeg(command, log, name, playlist["duration"])
                     diagnostic_text = log.read_text(errors="replace")
                     if result.returncode and any(message in diagnostic_text for message in
                                                  ("dimensions not set", "sample rate not set")):
-                        retry = command.copy()
-                        position = retry.index("-playlist")
-                        retry[position:position] = ["-probesize", "256M", "-analyzeduration", "150M"]
+                        input_probe = ["-probesize", "256M", "-analyzeduration", "150M"]
+                        position = command.index("-playlist")
+                        command[position:position] = input_probe
                         write_log_note(log, "Retrying with a larger input probe.")
-                        result = run_ffmpeg(retry, log, name, playlist["duration"], append=True)
+                        result = run_ffmpeg(command, log, name, playlist["duration"], append=True)
                     if result.returncode:
                         diagnostics = log.read_text(errors="replace")
                         reason = next((line.strip() for line in reversed(diagnostics.splitlines())
@@ -666,7 +670,7 @@ def extract(source, root, identity, playlists, prefix=""):
                         observed = completeness(playlist, probe(temp))
                         check_packet_timestamps(temp)
                         correction["packets_checked"] = compare_boundary_packets(
-                            source, number, temp, streams, correction)
+                            source, number, temp, streams, correction, input_probe)
                         write_log_note(log, f"Source packet comparison passed: {correction['packets_checked']}")
                     checksum = digest(temp)
                     with temp.open("rb") as handle:

@@ -117,6 +117,20 @@ class BluRayTests(unittest.TestCase):
         self.assertIn("FFmpeg started", stream.getvalue())
         self.assertIn("FFmpeg completed", stream.getvalue())
 
+    def test_interactive_ffmpeg_failure_does_not_report_completion(self):
+        command = [sys.executable, "-c",
+                   "import os, sys; fd = sys.argv[sys.argv.index('-progress') + 1]; "
+                   "os.write(int(fd.split(':')[1]), b'progress=end\\n'); sys.exit(1)",
+                   "-nostdin"]
+        with io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as stream, \
+             contextlib.redirect_stderr(stream), \
+             patch.dict(globals_, {"Progress": lambda: module["Progress"](stream, interactive=True)}):
+            result = module["run_ffmpeg"](command, self.out / "failure.log", "playlist", 10)
+            self.assertEqual(result.returncode, 1)
+            text = stream.buffer.getvalue().decode()
+            self.assertIn("FFmpeg failed (1)", text)
+            self.assertNotIn("✓", text)
+
     def test_prefixed_playlist_extraction_verifies_and_resumes(self):
         with patch.dict(globals_, {"probe": lambda path: self.media, "check_packet_timestamps": lambda path: None}), \
              patch.object(subprocess, "run", side_effect=self.ffmpeg) as ffmpeg:
@@ -293,16 +307,28 @@ class BluRayTests(unittest.TestCase):
                              {"codec_type": "audio", "codec_name": "ac3",
                               "tags": {"language": "eng"}}]}
         discontinuity = module["TimestampDiscontinuity"]("Non-increasing DTS")
+
+        def needs_larger_probe(command, **kwargs):
+            if "-probesize" not in command:
+                kwargs["stdout"].write("dimensions not set\n")
+                return subprocess.CompletedProcess(command, 234)
+            return self.ffmpeg(command, **kwargs)
+
+        compare = unittest.mock.Mock(return_value={"video": 4, "audio": 5})
         with patch.dict(globals_, {"probe": lambda path: media}), \
              patch.dict(globals_, {"check_packet_timestamps": unittest.mock.Mock(
                  side_effect=[discontinuity, None])}), \
-             patch.dict(globals_, {"compare_boundary_packets": lambda *args: {"video": 4, "audio": 5}}), \
-             patch.object(subprocess, "run", side_effect=self.ffmpeg) as ffmpeg:
+             patch.dict(globals_, {"compare_boundary_packets": compare}), \
+             patch.object(subprocess, "run", side_effect=needs_larger_probe) as ffmpeg:
             self.assertEqual(extract(self.source, self.out, self.identity, {1: playlist}), 0)
-        self.assertEqual(ffmpeg.call_count, 2)
+        self.assertEqual(ffmpeg.call_count, 3)
         retry = ffmpeg.call_args.args[0]
         self.assertIn("-copyts", retry)
         self.assertIn("-bsf:v", retry)
+        position = retry.index("-probesize")
+        probe_options = ["-probesize", "256M", "-analyzeduration", "150M"]
+        self.assertEqual(retry[position:position + 4], probe_options)
+        self.assertEqual(compare.call_args.args[-1], probe_options)
         receipt = json.loads((self.out / "titles/playlist_00001.mkv.receipt.json").read_text())
         self.assertEqual(receipt["timestamp_correction"]["packets_checked"], {"video": 4, "audio": 5})
         self.assertIn("video wrap adjustment", (self.out / "logs/playlist_00001.log").read_text())
