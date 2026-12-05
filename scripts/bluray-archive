@@ -408,23 +408,35 @@ def probe(path):
     return json.loads(result.stdout)
 
 
-def check_packet_timestamps(path):
-    command = [FFPROBE, "-v", "error", "-show_packets",
-               "-show_entries", "packet=stream_index,dts_time", "-of", "csv=p=0", str(path)]
+def check_packet_timestamps(path, presentation_counts=None):
+    field = "pts_time" if presentation_counts is not None else "dts_time"
+    command = [FFPROBE, "-v", "error"]
+    if presentation_counts is not None:
+        command.extend(["-fflags", "+noparse+nofillin"])
+    command.extend(["-show_packets", "-show_entries", f"packet=stream_index,{field}",
+                    "-of", "csv=p=0", str(path)])
     with tempfile.TemporaryFile(mode="w+") as errors:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors, text=True)
         previous = {}
+        counts = defaultdict(int)
         try:
             for line in process.stdout:
                 fields = line.strip().split(",")
                 if len(fields) < 2 or fields[1] == "N/A":
+                    if presentation_counts is not None:
+                        raise ValueError("Missing stored presentation timestamp")
                     continue
                 index, timestamp = int(fields[0]), float(fields[1])
                 if not math.isfinite(timestamp):
                     raise ValueError(f"Invalid packet timestamp in stream {index}")
-                if index in previous and timestamp <= previous[index]:
+                if presentation_counts is not None:
+                    counts[index] += 1
+                # MPEG-2 pictures are stored in decode order, so their PTS can go backward.
+                require_increasing = presentation_counts is None or index != 0
+                if require_increasing and index in previous and timestamp <= previous[index]:
                     raise TimestampDiscontinuity(
-                        f"Non-increasing DTS in stream {index}: {previous[index]:.6f}s then {timestamp:.6f}s"
+                        f"Non-increasing {field[:3].upper()} in stream {index}: "
+                        f"{previous[index]:.6f}s then {timestamp:.6f}s"
                     )
                 previous[index] = timestamp
         except (ValueError, OSError):
@@ -436,6 +448,9 @@ def check_packet_timestamps(path):
         if process.wait():
             errors.seek(0)
             raise ValueError(f"Packet inspection failed: {errors.read().strip()}")
+        if presentation_counts is not None and counts != {0: presentation_counts["video"],
+                                                          1: presentation_counts["audio"]}:
+            raise ValueError("Stored presentation timestamp packet counts differ from the receipt")
 
 
 def completeness(playlist, media):
@@ -592,10 +607,10 @@ def probe_video_clock_reset(source, playlist, streams, input_probe):
 
 
 def correction_filter(correction):
-    if "first_reset_packet" in correction:
+    if "first_reset_packet" in correction or "first_wrap_packet" in correction:
         condition = f"gte(POS\\,{correction['source_packet_position']})"
         offset = correction["video_offset_seconds"]
-        return ":".join(f"{field.lower()}=if({condition}\\,{field}+{offset:.9f}/TB\\,{field})"
+        return ":".join(f"{field.lower()}=if({condition}\\,{field}{offset:+.9f}/TB\\,{field})"
                         for field in ("PTS", "DTS"))
     jump = correction["jump_seconds"]
     threshold = correction["threshold_seconds"]
@@ -604,13 +619,15 @@ def correction_filter(correction):
 
 
 def compared_packet_times(kind, stream, correction):
+    if correction.get("method") == "mpeg2_presentation":
+        return ("pts_time",)
     # FFmpeg stores VC-1 in Matroska's VFW compatibility mode, which writes DTS.
     if kind == "video" and stream.get("codec") == "vc1" and "first_reset_packet" in correction:
         return ("dts_time", "duration_time")
     return ("pts_time", "dts_time", "duration_time")
 
 
-def compare_boundary_packets(source, number, output, streams, correction, input_probe=()):
+def compare_boundary_packets(source, number, output, streams, correction, input_probe=(), filtered=None):
     """Compare all source packets, payload hashes and mapped timestamps."""
     ordered = sorted(streams, key=lambda key: ({"video": 0, "audio": 1}[key[0]], key[1]))
     counts = {}
@@ -623,6 +640,10 @@ def compare_boundary_packets(source, number, output, streams, correction, input_
         input_command = [FFPROBE, "-v", "error", *input_probe, "-playlist", str(number),
                          "-select_streams", f"i:0x{pid:x}", *options, "bluray:" + str(source)]
         output_command = [FFPROBE, "-v", "error", "-select_streams", selector, *options, str(output)]
+        if filtered is not None:
+            input_command = [FFPROBE, "-v", "error", "-select_streams", f"i:0x{pid:x}",
+                             *options, str(filtered)]
+            output_command[3:3] = ["-fflags", "+noparse+nofillin"]
         with ExitStack() as stack:
             input_errors = stack.enter_context(tempfile.TemporaryFile(mode="w+"))
             output_errors = stack.enter_context(tempfile.TemporaryFile(mode="w+"))
@@ -640,9 +661,10 @@ def compare_boundary_packets(source, number, output, streams, correction, input_
                     count += 1
                     if not original.get("data_hash") or original["data_hash"] != actual.get("data_hash"):
                         raise ValueError(f"{kind} packet {count} differs from the source")
-                    reset_packet = correction.get("first_reset_packet") if kind == "video" else None
-                    if reset_packet == count and original.get("pos") != str(correction["source_packet_position"]):
-                        raise ValueError(f"Video clock reset packet {count} changed source position")
+                    boundary_packet = (correction.get("first_reset_packet", correction.get("first_wrap_packet"))
+                                       if kind == "video" else None)
+                    if boundary_packet == count and original.get("pos") != str(correction["source_packet_position"]):
+                        raise ValueError(f"Video boundary packet {count} changed source position")
                     for field in time_fields:
                         try:
                             expected_time = float(original[field])
@@ -652,8 +674,8 @@ def compare_boundary_packets(source, number, output, streams, correction, input_
                         if field != "duration_time":
                             expected_time += (correction.get("mux_start_shift_seconds", 0)
                                               - correction["source_start_seconds"])
-                            if reset_packet is not None:
-                                if count >= reset_packet:
+                            if boundary_packet is not None:
+                                if count >= boundary_packet:
                                     expected_time += correction["video_offset_seconds"]
                             elif kind == "video" and expected_time >= correction["threshold_seconds"]:
                                 expected_time -= correction["jump_seconds"]
@@ -662,8 +684,8 @@ def compare_boundary_packets(source, number, output, streams, correction, input_
                             raise ValueError(f"{kind} packet {count} {field} differs from the source")
                 if not count:
                     raise ValueError(f"No {kind} packets found")
-                if kind == "video" and count < correction.get("first_reset_packet", 0):
-                    raise ValueError("Video clock reset packet is missing during source comparison")
+                if kind == "video" and count < correction.get("first_reset_packet", correction.get("first_wrap_packet", 0)):
+                    raise ValueError("Video boundary packet is missing during source comparison")
                 for process, errors in zip(processes, (input_errors, output_errors)):
                     if process.wait():
                         errors.seek(0)
@@ -676,6 +698,138 @@ def compare_boundary_packets(source, number, output, streams, correction, input_
                     process.stdout.close()
                     process.wait()
     return counts
+
+
+def mpeg2_wrap_candidate(playlist, streams):
+    correction = boundary_correction(playlist, streams)
+    if (correction and {s["codec"] for s in streams.values()} == {"mpeg2video", "ac3"}
+            and not any(clip["interactive_graphics"] for clip in playlist["clips"])
+            and playlist["clips"][0]["id"] != playlist["clips"][1]["id"]):
+        return correction
+    return None
+
+
+def mpeg2_wrap_evidence(packets, playlist, tracks, correction):
+    """Locate the forward wrap and check both authored clip ranges."""
+    first, second = playlist["clips"]
+    tail_end = first["in"] + second["start"] + second["out"] - second["in"]
+    counts = defaultdict(int)
+    first_dts = {}
+    previous = {}
+    latest = defaultdict(lambda: -math.inf)
+    boundary = None
+    largest_video_position = -1
+    for line in packets:
+        fields = dict(field.split("=", 1) for field in line.strip().split("|") if "=" in field)
+        if "stream_index" not in fields:
+            continue
+        kind = tracks.get(int(fields["stream_index"]))
+        if kind is None:
+            continue
+        try:
+            dts, pts = (int(fields[key]) / 90000 for key in ("dts", "pts"))
+            pos = int(fields["pos"]) if kind == "video" else 0
+        except (KeyError, ValueError) as exc:
+            raise ValueError("Missing MPEG-2 source packet timing or position") from exc
+        counts[kind] += 1
+        if kind not in first_dts:
+            if abs(dts - first["in"]) > 0.25:
+                raise ValueError(f"Source {kind} does not start near the authored in-point")
+            first_dts[kind] = dts
+        if kind == "video":
+            if dts - first["in"] >= correction["threshold_seconds"]:
+                if boundary is None:
+                    last = previous.get(kind, -math.inf)
+                    mapped = dts - correction["jump_seconds"]
+                    if (pos <= largest_video_position or abs(last - first["out"]) > 0.25
+                            or not -1.5 / 90000 <= mapped - last <= 0.25
+                            or latest[kind] < first["out"] - 0.15):
+                        raise ValueError("MPEG-2 forward wrap does not match the authored clip boundary")
+                    boundary = {"first_wrap_packet": counts[kind], "source_packet_position": pos,
+                                "mapped_dts_gap_ticks": round((mapped - last) * 90000)}
+                    latest[kind] = -math.inf
+                pts -= correction["jump_seconds"]
+                if pos < boundary["source_packet_position"]:
+                    raise ValueError("MPEG-2 packets cross the source boundary again")
+            elif boundary is not None:
+                raise ValueError("Source MPEG-2 clock changed again after the wrap")
+            largest_video_position = max(largest_video_position, pos)
+        if dts <= previous.get(kind, -math.inf):
+            raise ValueError(f"Source {kind} decode timestamps are not increasing")
+        end = tail_end if kind == "video" and boundary else first["out"]
+        if pts > end + 0.15:
+            raise ValueError(f"Source {kind} extends beyond the authored clip")
+        latest[kind] = max(latest[kind], pts)
+        previous[kind] = dts
+    if not boundary or latest["video"] < tail_end - 0.15 or latest["audio"] < first["out"] - 0.15:
+        raise ValueError("Incomplete coverage of the authored MPEG-2 clip ranges")
+    return {**correction, **boundary, "method": "mpeg2_presentation",
+            "video_offset_seconds": -correction["jump_seconds"],
+            "mux_start_shift_seconds": max(0, first["in"] - min(first_dts.values()))}
+
+
+def recover_mpeg2_presentation(source, playlist, streams, correction, command, temp, log, label):
+    filtered = temp.with_name("without-padding.m2ts")
+    write_log_note(log, "Retrying MPEG-2 playlist with transport padding removed.")
+    with filtered.open("wb") as output, log.open("ab") as errors:
+        subprocess.run([info_tool(), "--read-without-padding", f"{playlist['id']:05d}", str(source)],
+                       stdout=output, stderr=errors, check=True)
+    tracks = {}
+    for stream in probe(filtered)["streams"]:
+        if stream["codec_type"] not in ("video", "audio"):
+            continue
+        key = stream["codec_type"], int(stream["id"], 0)
+        if key not in streams or stream["time_base"] != "1/90000":
+            raise ValueError("Filtered transport stream does not match the authored MPEG-2 streams")
+        tracks[stream["index"]] = key[0]
+    if sorted(tracks.values()) != ["audio", "video"]:
+        raise ValueError("Filtered transport stream lacks an authored MPEG-2 stream")
+    packet_probe = [FFPROBE, "-v", "error", "-show_packets",
+                    "-show_entries", "packet=stream_index,dts,pts,pos",
+                    "-of", "compact=p=0:nk=0", str(filtered)]
+    with log.open("ab") as errors, subprocess.Popen(
+            packet_probe, stdout=subprocess.PIPE, stderr=errors, text=True) as process:
+        try:
+            correction = mpeg2_wrap_evidence(process.stdout, playlist, tracks, correction)
+            if process.wait():
+                raise ValueError("Could not inspect filtered MPEG-2 packets")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+    first_input = command.index("-i")
+    retry = [*command[:command.index("-y") + 1], "-copyts", "-start_at_zero",
+             "-i", str(filtered), *command[first_input + 2:]]
+    retry[-3:-3] = ["-copyinkf", "-avoid_negative_ts", "make_non_negative",
+                   "-bsf:v", "setts=" + correction_filter(correction)]
+    write_log_note(log, f"Measured MPEG-2 wrap at video packet {correction['first_wrap_packet']} "
+                        f"(byte {correction['source_packet_position']} in filtered input).")
+    result = run_ffmpeg(retry, log, label, playlist["duration"], append=True)
+    if result.returncode:
+        raise ValueError(f"Filtered MPEG-2 remux failed ({result.returncode}); see {log}")
+    observed = completeness(playlist, probe(temp))
+    correction["timestamp_fields_checked"] = {"video": ["pts_time"], "audio": ["pts_time"]}
+    correction["packets_checked"] = compare_boundary_packets(
+        source, playlist["id"], temp, streams, correction, filtered=filtered)
+    check_packet_timestamps(temp, correction["packets_checked"])
+    write_log_note(log, f"Stored presentation timestamps and source packets match: {correction['packets_checked']}")
+    return observed, correction
+
+
+def check_receipted_timestamps(path, playlist, streams, receipt):
+    correction = receipt.get("timestamp_correction", {})
+    if not isinstance(correction, dict):
+        raise ValueError("Invalid timestamp correction receipt")
+    if correction.get("method") == "mpeg2_presentation":
+        counts = correction.get("packets_checked", {})
+        if (not mpeg2_wrap_candidate(playlist, streams) or not isinstance(counts, dict)
+                or set(counts) != {"video", "audio"}
+                or correction.get("timestamp_fields_checked") != {"video": ["pts_time"], "audio": ["pts_time"]}
+                or any(type(count) is not int or count <= 0 for count in counts.values())):
+            raise ValueError("Invalid MPEG-2 presentation comparison receipt")
+        check_packet_timestamps(path, counts)
+        return correction
+    check_packet_timestamps(path)
+    return None
 
 
 def extract(source, root, identity, playlists, prefix=""):
@@ -697,7 +851,7 @@ def extract(source, root, identity, playlists, prefix=""):
                 if receipt and receipt["status"] == "complete":
                     try:
                         completeness(playlist, probe(path))
-                        check_packet_timestamps(path)
+                        check_receipted_timestamps(path, playlist, streams, receipt)
                     except (ValueError, subprocess.CalledProcessError) as exc:
                         receipt.update({"status": "incomplete", "error": str(exc)})
                         atomic_json(receipt_path(path), receipt)
@@ -737,61 +891,70 @@ def extract(source, root, identity, playlists, prefix=""):
                         command[position:position] = input_probe
                         write_log_note(log, "Retrying with a larger input probe.")
                         result = run_ffmpeg(command, log, name, playlist["duration"], append=True)
-                    if result.returncode:
-                        diagnostics = log.read_text(errors="replace")
-                        reason = next((line.strip() for line in reversed(diagnostics.splitlines())
-                                       if any(message in line for message in
-                                              ("dimensions not set", "sample rate not set",
-                                               "Packet corrupt", "corrupt input packet",
-                                               "Could not write header"))), "")
-                        detail = f": {reason}" if reason else ""
-                        raise ValueError(f"FFmpeg failed ({result.returncode}){detail}; see {log}")
-                    observed = completeness(playlist, probe(temp))
-                    correction = None
-                    try:
-                        check_packet_timestamps(temp)
-                    except TimestampDiscontinuity:
-                        correction = boundary_correction(playlist, streams)
-                        if correction is None:
-                            raise
-                        write_log_note(log, "Checking for a video clock reset at the clip boundary.")
-                        reset = probe_video_clock_reset(source, playlist, streams, input_probe)
-                        if reset is not None:
-                            correction = reset
-                        retry = command.copy()
-                        position = retry.index("-playlist")
-                        retry[position:position] = ["-copyts", "-start_at_zero"]
-                        correction_args = ["-bsf:v", "setts=" + correction_filter(correction)]
-                        if reset is not None:
-                            correction_args[:0] = ["-copyinkf", "-avoid_negative_ts", "make_non_negative"]
-                        retry[-3:-3] = correction_args
-                        if reset is not None:
-                            write_log_note(log, "Retrying with a video clock reset adjustment of "
-                                           f"{reset['video_offset_seconds']:.9f}s starting at video packet "
-                                           f"{reset['first_reset_packet']} (source byte {reset['source_packet_position']}).")
-                            if reset["mux_start_shift_seconds"]:
-                                write_log_note(log, f"Matroska start offset: {reset['mux_start_shift_seconds']:.9f}s "
-                                               "for all streams.")
-                        else:
-                            write_log_note(log, "Retrying with original timestamps and a "
-                                           f"{correction['jump_seconds']:.9f}s video wrap adjustment "
-                                           f"at {correction['threshold_seconds']:.9f}s.")
-                        result = run_ffmpeg(retry, log, name, playlist["duration"], append=True)
+                    fallback = None
+                    if result.returncode and input_probe:
+                        last_attempt = log.read_text(errors="replace").rsplit("=== FFmpeg command ===", 1)[-1]
+                        if any(reason in last_attempt for reason in ("dimensions not set", "sample rate not set")):
+                            fallback = mpeg2_wrap_candidate(playlist, streams)
+                    if fallback is not None:
+                        observed, correction = recover_mpeg2_presentation(
+                            source, playlist, streams, fallback, command, temp, log, name)
+                    else:
                         if result.returncode:
-                            raise ValueError(f"Timestamp correction failed ({result.returncode}); see {log}")
+                            diagnostics = log.read_text(errors="replace")
+                            reason = next((line.strip() for line in reversed(diagnostics.splitlines())
+                                           if any(message in line for message in
+                                                  ("dimensions not set", "sample rate not set",
+                                                   "Packet corrupt", "corrupt input packet",
+                                                   "Could not write header"))), "")
+                            detail = f": {reason}" if reason else ""
+                            raise ValueError(f"FFmpeg failed ({result.returncode}){detail}; see {log}")
                         observed = completeness(playlist, probe(temp))
-                        check_packet_timestamps(temp)
-                        correction["packets_checked"] = compare_boundary_packets(
-                            source, number, temp, streams, correction, input_probe)
-                        if reset is not None:
-                            correction["timestamp_fields_checked"] = {
-                                kind: list(compared_packet_times(kind, stream, correction))
-                                for (kind, _), stream in streams.items()
-                            }
-                            if "pts_time" not in correction["timestamp_fields_checked"]["video"]:
-                                write_log_note(log, "VC-1 in Matroska stores video decode timestamps. "
-                                               "Independent video presentation timestamps were not compared.")
-                        write_log_note(log, f"Source packet comparison passed: {correction['packets_checked']}")
+                        correction = None
+                        try:
+                            check_packet_timestamps(temp)
+                        except TimestampDiscontinuity:
+                            correction = boundary_correction(playlist, streams)
+                            if correction is None:
+                                raise
+                            write_log_note(log, "Checking for a video clock reset at the clip boundary.")
+                            reset = probe_video_clock_reset(source, playlist, streams, input_probe)
+                            if reset is not None:
+                                correction = reset
+                            retry = command.copy()
+                            position = retry.index("-playlist")
+                            retry[position:position] = ["-copyts", "-start_at_zero"]
+                            correction_args = ["-bsf:v", "setts=" + correction_filter(correction)]
+                            if reset is not None:
+                                correction_args[:0] = ["-copyinkf", "-avoid_negative_ts", "make_non_negative"]
+                            retry[-3:-3] = correction_args
+                            if reset is not None:
+                                write_log_note(log, "Retrying with a video clock reset adjustment of "
+                                               f"{reset['video_offset_seconds']:.9f}s starting at video packet "
+                                               f"{reset['first_reset_packet']} (source byte {reset['source_packet_position']}).")
+                                if reset["mux_start_shift_seconds"]:
+                                    write_log_note(log, f"Matroska start offset: {reset['mux_start_shift_seconds']:.9f}s "
+                                                   "for all streams.")
+                            else:
+                                write_log_note(log, "Retrying with original timestamps and a "
+                                               f"{correction['jump_seconds']:.9f}s video wrap adjustment "
+                                               f"at {correction['threshold_seconds']:.9f}s.")
+                            result = run_ffmpeg(retry, log, name, playlist["duration"], append=True)
+                            if result.returncode:
+                                raise ValueError(f"Timestamp correction failed ({result.returncode}); see {log}")
+                            observed = completeness(playlist, probe(temp))
+                            check_packet_timestamps(temp)
+                            correction["packets_checked"] = compare_boundary_packets(
+                                source, number, temp, streams, correction, input_probe)
+                            if reset is not None:
+                                correction["timestamp_fields_checked"] = {
+                                    kind: list(compared_packet_times(kind, stream, correction))
+                                    for (kind, _), stream in streams.items()
+                                }
+                                if "pts_time" not in correction["timestamp_fields_checked"]["video"]:
+                                    write_log_note(log, "VC-1 in Matroska stores video decode timestamps. "
+                                                   "Independent video presentation timestamps were not compared.")
+                            write_log_note(log, f"Source packet comparison passed: {correction['packets_checked']}")
                     checksum = digest(temp)
                     with temp.open("rb") as handle:
                         os.fsync(handle.fileno())
@@ -844,7 +1007,7 @@ def verify_locked(source, root, identity, playlists, menus, prefix="", selection
             playlist = playlists[number]
             entry.update({"playlist": number, "expected": playlist,
                           "log": f"logs/playlist_{number:05d}.log"})
-            expected_streams(playlist)
+            streams = expected_streams(playlist)
             if not path.is_file():
                 log_path = root / entry["log"]
                 if log_path.is_file():
@@ -860,7 +1023,9 @@ def verify_locked(source, root, identity, playlists, menus, prefix="", selection
                 raise ValueError(receipt.get("error", "Incomplete playlist output; re-extract"))
             try:
                 entry["observed"] = completeness(playlist, probe(path))
-                check_packet_timestamps(path)
+                presentation = check_receipted_timestamps(path, playlist, streams, receipt)
+                if presentation is not None:
+                    entry["timestamp_correction"] = presentation
             except (ValueError, subprocess.CalledProcessError) as exc:
                 receipt.update({"status": "incomplete", "error": str(exc)})
                 atomic_json(receipt_path(path), receipt)

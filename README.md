@@ -157,6 +157,14 @@ by byte position. For VC-1 clock resets, FFmpeg's Matroska muxer stores video
 decode timestamps. The comparison checks those timestamps, packet durations,
 and payloads. The playlist log and receipt record the adjustment and which
 timestamp fields were checked.
+
+If probing still fails on a supported two-clip MPEG-2 playlist, extraction can
+retry after filtering transport padding into a temporary file. The retry keeps
+the opening non-keyframe packets and checks every audio and video payload in
+order against the filtered disc stream. For this Matroska output it compares
+the stored presentation timestamps, and records the source clip boundary and
+packet counts in the receipt. The temporary file needs space alongside the
+MKV during extraction.
 Multiple angles, interactive or timed stills, secondary streams, and
 unsupported codecs are reported for investigation. Interactive graphics and
 Blu-ray Java navigation are listed in the manifest. Blu-ray menu preservation

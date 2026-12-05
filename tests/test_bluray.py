@@ -290,6 +290,89 @@ class BluRayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Non-increasing DTS"):
                 module["check_packet_timestamps"](self.source)
 
+    def test_mpeg2_presentation_recovery_is_rechecked_on_resume_and_verify(self):
+        video = self.playlist["clips"][0]
+        audio = {"type": "audio", "pid": 4352, "coding": 129}
+        playlist = dict(self.playlist, duration=101, chapters=[0, 100], clips=[
+            dict(video, start=0, **{"in": 4000, "out": 4100}, streams=video["streams"] + [audio]),
+            dict(video, id="00002", start=100, **{"in": 600, "out": 601}),
+        ])
+        media = {"format": {"duration": "101"}, "chapters": [{"start_time": "0"}, {"start_time": "100"}],
+                 "streams": [{"codec_type": "video", "codec_name": "mpeg2video"},
+                             {"codec_type": "audio", "codec_name": "ac3"}]}
+        correction = {"method": "mpeg2_presentation", "packets_checked": {"video": 4, "audio": 2},
+                      "timestamp_fields_checked": {"video": ["pts_time"], "audio": ["pts_time"]}}
+
+        def ffmpeg(command, log, *args, append=False):
+            with log.open("a" if append else "w") as f:
+                f.write("=== FFmpeg command ===\ndimensions not set\n")
+            return subprocess.CompletedProcess(command, 234)
+
+        def recover(source, playlist, streams, correction_base, command, temp, log, name):
+            temp.write_bytes(b"checked media")
+            return completeness(playlist, media), correction
+
+        inspect = unittest.mock.Mock()
+        fallback = unittest.mock.Mock(side_effect=recover)
+        with patch.dict(globals_, {"probe": lambda path: media, "run_ffmpeg": ffmpeg,
+                                   "recover_mpeg2_presentation": fallback, "check_packet_timestamps": inspect}):
+            self.assertEqual(extract(self.source, self.out, self.identity, {1: playlist}), 0)
+            self.assertEqual(extract(self.source, self.out, self.identity, {1: playlist}), 0)
+            status, report = self.verify({1: playlist})
+        self.assertEqual(status, 0)
+        self.assertEqual(fallback.call_count, 1)
+        self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(inspect.call_args.args[1], correction["packets_checked"])
+        self.assertEqual(report["files"][0]["timestamp_correction"], correction)
+
+    def test_mpeg2_wrap_requires_packet_boundary_and_full_clip_coverage(self):
+        playlist = {"duration": 101, "clips": [
+            {"in": 4000, "out": 4100}, {"in": 600, "out": 601, "start": 100},
+        ]}
+        correction = {"jump_seconds": 2 ** 33 / 90000 - 3500, "threshold_seconds": 45000,
+                      "source_start_seconds": 4000}
+
+        def packet(index, dts, pts, pos, wrapped=False):
+            cycle = 2 ** 33 if wrapped else 0
+            return (f"stream_index={index}|dts={round(dts * 90000) + cycle}|"
+                    f"pts={round(pts * 90000) + cycle}|pos={pos}\n")
+
+        rows = [packet(0, 3999.96, 4000, 192), packet(1, 4000.001, 4000.001, 384),
+                packet(1, 4099.97, 4099.97, 768), packet(0, 4099.96, 4099.96, 960),
+                packet(0, 599.96, 600, 1152, True), packet(0, 600.96, 600.96, 1344, True)]
+        detect = module["mpeg2_wrap_evidence"]
+        evidence = detect(rows, playlist, {0: "video", 1: "audio"}, correction)
+        self.assertEqual(evidence["first_wrap_packet"], 3)
+        self.assertEqual(evidence["source_packet_position"], 1152)
+        self.assertEqual(evidence["mapped_dts_gap_ticks"], 0)
+        self.assertAlmostEqual(evidence["mux_start_shift_seconds"], 0.04)
+        with self.assertRaisesRegex(ValueError, "Incomplete coverage"):
+            detect(rows[:-1], playlist, {0: "video", 1: "audio"}, correction)
+
+    def test_stored_mpeg2_pts_recheck_keeps_b_frames_and_rejects_missing_times(self):
+        class FakeProbe:
+            def __init__(self, text):
+                self.stdout = io.StringIO(text)
+
+            def terminate(self):
+                pass
+
+            def wait(self):
+                return 0
+
+        read = "0,0.100\n0,0.033\n1,0.032\n0,0.067\n1,0.064\n"
+        counts = {"video": 3, "audio": 2}
+        check = module["check_packet_timestamps"]
+        with patch.object(subprocess, "Popen", return_value=FakeProbe(read)) as probe:
+            check(self.source, counts)
+            self.assertIn("+noparse+nofillin", probe.call_args.args[0])
+        with patch.object(subprocess, "Popen", return_value=FakeProbe(read.replace("0.033", "N/A"))):
+            with self.assertRaisesRegex(ValueError, "Missing stored presentation timestamp"):
+                check(self.source, counts)
+        with patch.object(subprocess, "Popen", return_value=FakeProbe(read.replace("1,0.064\n", ""))):
+            with self.assertRaisesRegex(ValueError, "packet counts differ"):
+                check(self.source, counts)
+
     def test_boundary_retry_requires_matching_source_packets(self):
         video = {"type": "video", "pid": 4113, "coding": 2}
         audio = {"type": "audio", "pid": 4352, "coding": 129, "language": "eng"}

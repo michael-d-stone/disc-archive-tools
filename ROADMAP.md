@@ -155,6 +155,13 @@ FFmpeg decode reports a corrupt frame when crossing the join in both a
 raw joined sample and the corrected MKV, while the clips decode
 separately. Handling that playback transition remains open.
 
+Five other playlists on *Curvy Girls 3* (00003–00006 and 00008) failed
+while probing because libbluray supplied long stretches of transport
+padding before the authored streams. The MPEG-2 retry now removes
+padding, preserves the opening packets, and checks the stored
+presentation timestamps and the source packet sequence. All five
+passed selected extraction and verification in staging.
+
 The shared patterns may reflect a common studio authoring workflow or template;
 that is a hypothesis, not an established cause. They do not establish whether
 the source data is damaged, the disc authoring is unusual, or our reading and
