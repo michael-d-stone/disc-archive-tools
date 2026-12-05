@@ -145,6 +145,16 @@ Angel releases, showed strikingly similar playlist structures and failures:
   FFmpeg also reported corrupt packets while reading it.
 - Playlist 00000 stopped on a packet FFmpeg flagged as corrupt.
 
+A follow-up on *Curvy Girls 3* playlist 00012 located a backward video
+clock reset at the final one-second clip. The extractor can now map
+that reset to the authored timeline using the source packet position.
+The staged MKV preserved all 234,705 video and 305,880 audio packet
+payloads and passed the stored timestamp and chapter checks.
+The two clips have different VC-1 decoder configuration data. A strict
+FFmpeg decode reports a corrupt frame when crossing the join in both a
+raw joined sample and the corrected MKV, while the clips decode
+separately. Handling that playback transition remains open.
+
 The shared patterns may reflect a common studio authoring workflow or template;
 that is a hypothesis, not an established cause. They do not establish whether
 the source data is damaged, the disc authoring is unusual, or our reading and

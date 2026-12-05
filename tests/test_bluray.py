@@ -316,6 +316,7 @@ class BluRayTests(unittest.TestCase):
 
         compare = unittest.mock.Mock(return_value={"video": 4, "audio": 5})
         with patch.dict(globals_, {"probe": lambda path: media}), \
+             patch.dict(globals_, {"probe_video_clock_reset": lambda *args: None}), \
              patch.dict(globals_, {"check_packet_timestamps": unittest.mock.Mock(
                  side_effect=[discontinuity, None])}), \
              patch.dict(globals_, {"compare_boundary_packets": compare}), \
@@ -335,19 +336,52 @@ class BluRayTests(unittest.TestCase):
 
         self.source.write_bytes(b"other disc")
         other_identity = source_details(self.source)[1]
+        reset = {"source_start_seconds": 4196.4, "first_reset_packet": 80,
+                 "source_packet_position": 76800, "video_offset_seconds": 3930.500422222,
+                 "mux_start_shift_seconds": 0.033}
         with patch.dict(globals_, {"probe": lambda path: media}), \
+             patch.dict(globals_, {"probe_video_clock_reset": lambda *args: reset}), \
              patch.dict(globals_, {"check_packet_timestamps": unittest.mock.Mock(
                  side_effect=[discontinuity, None])}), \
              patch.dict(globals_, {"compare_boundary_packets": unittest.mock.Mock(
                  side_effect=ValueError("audio packet differs from source"))}), \
-             patch.object(subprocess, "run", side_effect=self.ffmpeg):
+             patch.object(subprocess, "run", side_effect=self.ffmpeg) as ffmpeg:
             self.assertEqual(extract(self.source, self.out, other_identity, {1: playlist}), 1)
+        command = ffmpeg.call_args.args[0]
+        self.assertIn("-copyinkf", command)
+        self.assertIn("gte(POS\\,76800)", command[command.index("-bsf:v") + 1])
         self.assertEqual(json.loads(
             (self.out / "titles/playlist_00001.mkv.receipt.json").read_text())["source"], self.identity)
 
     def test_boundary_correction_rejects_other_stream_layouts(self):
         streams = module["expected_streams"](self.playlist)
         self.assertIsNone(module["boundary_correction"](self.playlist, streams))
+
+    def test_video_clock_reset_requires_a_located_boundary_and_complete_tail(self):
+        playlist = {"clips": [{"in": 620, "out": 10400},
+                              {"in": 600, "out": 601, "start": 9780}]}
+        packets = [
+            "dts_time=619.958|pts_time=620.000|pos=192\n",
+            "dts_time=10399.917|pts_time=10399.958|pos=1000000\n",
+            "dts_time=599.958|pts_time=600.000|pos=1000192\n",
+            "dts_time=600.900|pts_time=600.958|pos=1000384\n",
+        ]
+        detect = module["find_video_clock_reset"]
+        correction = detect(packets, playlist)
+        self.assertEqual(correction["first_reset_packet"], 3)
+        self.assertEqual(correction["source_packet_position"], 1000192)
+        self.assertEqual(correction["source_start_seconds"], 620)
+        self.assertEqual(correction["video_offset_seconds"], 9800)
+        self.assertAlmostEqual(correction["mux_start_shift_seconds"], 0.042)
+        expression = module["correction_filter"](correction)
+        self.assertEqual(expression.count("gte(POS\\,1000192)"), 2)
+        self.assertIn("DTS+9800.000000000/TB", expression)
+        with self.assertRaisesRegex(ValueError, "did not reach the end"):
+            detect(packets[:3], playlist)
+        with self.assertRaisesRegex(ValueError, "no source packet position"):
+            detect([*packets[:2], packets[2].replace("1000192", "N/A"), packets[3]], playlist)
+        with self.assertRaisesRegex(ValueError, "authored clip boundary"):
+            detect([packets[0], packets[1].replace("10399.917", "9000"), *packets[2:]], playlist)
 
     def test_boundary_packet_comparison_checks_hashes_and_mapped_timestamps(self):
         class FakeProbe:
@@ -391,6 +425,39 @@ class BluRayTests(unittest.TestCase):
         with patch.object(subprocess, "Popen", side_effect=[FakeProbe(source_video), FakeProbe("")]):
             with self.assertRaisesRegex(ValueError, "packet count differs"):
                 module["compare_boundary_packets"](self.source, 1, self.out, streams, correction)
+
+        reset_source = (
+            "pts_time=620|dts_time=619.958|duration_time=0.042|data_hash=first|pos=192\n"
+            "pts_time=600|dts_time=599.958|duration_time=0.042|data_hash=second|pos=384\n"
+        )
+        reset_output = (
+            "pts_time=0.042|dts_time=0|duration_time=0.042|data_hash=first\n"
+            "pts_time=9780.042|dts_time=9780|duration_time=0.042|data_hash=second\n"
+        )
+        reset_audio = "pts_time=620|dts_time=620|duration_time=0.032|data_hash=audio\n"
+        shifted_audio = "pts_time=0.042|dts_time=0.042|duration_time=0.032|data_hash=audio\n"
+        reset = {"first_reset_packet": 2, "source_packet_position": 384,
+                 "source_start_seconds": 620, "video_offset_seconds": 9800, "mux_start_shift_seconds": 0.042}
+        probes = [FakeProbe(lines) for lines in (reset_source, reset_output, reset_audio, shifted_audio)]
+        with patch.object(subprocess, "Popen", side_effect=probes):
+            counts = module["compare_boundary_packets"](self.source, 1, self.out, streams, reset)
+        self.assertEqual(counts, {"video": 2, "audio": 1})
+        moved = reset_source.replace("pos=384", "pos=576")
+        with patch.object(subprocess, "Popen", side_effect=[FakeProbe(moved), FakeProbe(reset_output)]):
+            with self.assertRaisesRegex(ValueError, "changed source position"):
+                module["compare_boundary_packets"](self.source, 1, self.out, streams, reset)
+
+        vc1_streams = dict(streams)
+        vc1_streams["video", 4113] = {"codec": "vc1"}
+        missing_pts = reset_output.replace("pts_time=9780.042", "pts_time=N/A")
+        probes = [FakeProbe(lines) for lines in (reset_source, missing_pts, reset_audio, shifted_audio)]
+        with patch.object(subprocess, "Popen", side_effect=probes):
+            self.assertEqual(module["compare_boundary_packets"](
+                self.source, 1, self.out, vc1_streams, reset), counts)
+        wrong_dts = missing_pts.replace("dts_time=9780", "dts_time=9779.920")
+        with patch.object(subprocess, "Popen", side_effect=[FakeProbe(reset_source), FakeProbe(wrong_dts)]):
+            with self.assertRaisesRegex(ValueError, "video packet 2 dts_time differs"):
+                module["compare_boundary_packets"](self.source, 1, self.out, vc1_streams, reset)
 
     def test_incomplete_receipt_keeps_error_visible(self):
         with patch.dict(globals_, {"probe": lambda path: self.media, "check_packet_timestamps": lambda path: None}), \

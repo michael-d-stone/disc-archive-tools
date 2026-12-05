@@ -149,10 +149,14 @@ playlists stay in the archive. Omit the option to process the full disc.
 
 The playlist metadata comes from libbluray. Authored chapter marks are written
 to the MKV and checked alongside runtime, stream inventory, packet timestamps,
-and checksums. For a supported two-clip timestamp-wrap case, extraction retries
-with a video timestamp adjustment and compares every output video and audio
-packet with the source before publishing. The playlist log and receipt record
-the adjustment.
+and checksums. For supported two-clip clock wraps or backward resets,
+extraction retries with a video timestamp adjustment and compares every output
+video and audio packet with the source before publishing. A backward reset
+must match the authored clip boundary and identify the first affected packet
+by byte position. For VC-1 clock resets, FFmpeg's Matroska muxer stores video
+decode timestamps. The comparison checks those timestamps, packet durations,
+and payloads. The playlist log and receipt record the adjustment and which
+timestamp fields were checked.
 Multiple angles, interactive or timed stills, secondary streams, and
 unsupported codecs are reported for investigation. Interactive graphics and
 Blu-ray Java navigation are listed in the manifest. Blu-ray menu preservation
