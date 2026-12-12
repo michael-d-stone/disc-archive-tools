@@ -7,7 +7,7 @@ The versions listed below are the versions used during development and
 regression testing on Debian 12. They are not necessarily minimum supported
 versions.
 
-## DVD-specific dependencies
+## Disc libraries and utilities
 
 ### libdvdread
 
@@ -15,7 +15,7 @@ versions.
 - Debian packages: libdvdread8, libdvdread-dev
 - License: GPL-2.0-or-later, with separately licensed files in the upstream
   source distribution
-- Use: linked directly into `dvd-ifo-dump`
+- Use: linked into `dvd-ifo-dump`, `dvd-gallery-nav`, and the DVD-enabled FFmpeg build
 - Source use:
   - `<dvdread/dvd_reader.h>`
   - `<dvdread/ifo_read.h>`
@@ -50,11 +50,11 @@ The tested FFmpeg build was configured as:
     --enable-libdvdnav
     --enable-libbluray
 
-The project requires FFmpeg with the `dvdvideo` demuxer and the DVD support
-needed by the extraction scripts.
-
-FFmpeg performs lossless stream-copy extraction of DVD titles and menu
-content. ffprobe is used to inspect and verify extracted Matroska files.
+The project uses the `dvdvideo` demuxer for DVD and the `bluray:` protocol
+for Blu-ray. FFmpeg remuxes exposed streams, converts DVD LPCM to compatible
+Matroska PCM, and exports DVD still-gallery PNGs. FFprobe reads metadata and
+packets for verification. Both executables use the fixed installation paths
+described in the [installation manual](ops/INSTALLATION.md#build-and-install).
 
 ### lsdvd
 
@@ -64,25 +64,25 @@ content. ffprobe is used to inspect and verify extracted Matroska files.
 - Use: external executable
 - Not linked into disc-archive-tools code
 
-`dvd-title-extract` uses lsdvd to enumerate DVD titles before extraction.
+The DVD implementation uses `lsdvd -c` to enumerate titles and chapters for
+extraction and verification.
 
 ### bd_list_titles
 
 - Debian 12 package: [libbluray-bin](https://packages.debian.org/bookworm/amd64/libbluray-bin/filelist)
 - Use: optional external executable for manual Blu-ray inspection
 
-Run `bd_list_titles -a -l SOURCE` with a Blu-ray ISO or the directory
-containing `BDMV`. This
-inspection step uses the packaged tool independently of the project's FFmpeg
-build. The Blu-ray extraction commands inspect playlist metadata through libbluray.
+See the [Blu-ray operations example](ops/OPERATIONS.md#blu-ray) for usage.
+This inspection tool runs independently of the project's FFmpeg build.
 
 ### libbluray
 
 - Tested version: 1.3.4
 - Debian packages: libbluray2, libbluray-dev
 - License: LGPL-2.1-or-later, with separately licensed upstream files
-- Use: Blu-ray protocol support in the project's FFmpeg build
-- FFmpeg and the project’s `bluray-info` helper link to the system libbluray library
+- Use: Blu-ray protocol support in FFmpeg, playlist inventory and transport
+  reading in the `bluray-info` helper
+- FFmpeg and `bluray-info` link to the system libbluray library
 
 ### libudfread
 
@@ -101,15 +101,11 @@ build. The Blu-ray extraction commands inspect playlist metadata through libblur
 ### Python 3
 
 - Tested version: 3.11.2
-- Use: interpreter for `dvd-verify` and the regression test harness
+- Use: interpreter for the DVD and Blu-ray Python entry points, shared
+  implementations, the regression tools, and the experimental browser prototype
 - Third-party Python packages: none
 
 The Python programs currently use only the standard library.
-
-### awk
-
-- Tested implementation: GNU awk 5.2.1
-- Use: parses lsdvd output when determining the DVD title count
 
 ### Standard Unix utilities
 
@@ -119,9 +115,13 @@ The shell scripts and Makefile use ordinary system utilities including:
 - rm
 - install
 - dirname
+- mv
+- nproc
+- sha256sum
 
 On the Debian 12 development system these are provided by GNU coreutils where
-applicable.
+applicable. Older workflows used GNU awk 5.2.1. Python parses `lsdvd` output in
+the current DVD workflow.
 
 ## Build and test dependencies
 
@@ -133,12 +133,21 @@ applicable.
 ### C compiler
 
 - Tested compiler: GCC 12.2.0
-- Use: builds `src/ifo_dump.c`
+- Use: builds the DVD and Blu-ray C helpers and compiles the vendored FFmpeg
 
 ### C library
 
 - Tested environment: Debian glibc 2.36
 - Use: normal C runtime and standard library
+
+### Build and operator tools
+
+- GNU tar and XZ Utils unpack the vendored source. NASM and pkg-config
+  support the documented FFmpeg build on Debian 12 x86-64.
+- GnuPG and `gpgv` perform the documented release-key and detached signature
+  check. The Makefile invokes `sha256sum` for the vendored-file checksum check.
+- Git acquires the checkout and records the project revision. `rsync` is used
+  by the documented backup and restore drill. These are operator tools.
 
 ## Dependency relationship
 
@@ -146,8 +155,8 @@ disc-archive-tools vendors the unmodified FFmpeg 9.0.1 source archive and
 its verification materials under `vendor/`. Compiled FFmpeg binaries are not
 vendored.
 
-The project does not vendor libbluray, libudfread, libdvdread, libdvdnav, lsdvd, Bash, Python,
-GNU awk, GNU Make, GCC, or GNU coreutils.
+The disc libraries, `lsdvd`, build tools, and other runtime utilities are
+supplied by the operating system.
 
 The important dependency relationships are:
 
@@ -155,9 +164,11 @@ The important dependency relationships are:
 - FFmpeg and ffprobe are invoked as separate executables.
 - lsdvd is invoked as a separate executable.
 - Bash and Python are script interpreters.
-- awk and standard Unix utilities are invoked as separate commands.
+- Standard Unix utilities are invoked as separate commands.
 - `dvd-gallery-nav` links against libdvdread and libdvdnav to discover and trace
   interactive still galleries. The DVD-enabled FFmpeg build also uses both libraries.
+- `bluray-info` links against libbluray and libudfread. FFmpeg uses libbluray
+  for the `bluray:` reader.
 
 ## Provenance and licensing
 

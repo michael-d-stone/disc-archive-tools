@@ -39,13 +39,9 @@ The SHA-256 digest of the verified source archive is:
 
     cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635
 
-Users can verify the stored files with:
-
-    cd vendor
-    sha256sum -c SHA256SUMS
-
-The FFmpeg source archive can additionally be authenticated using the
-included detached signature and release-signing public key.
+Use the [installation manual](../docs/ops/INSTALLATION.md#authenticate-the-vendored-ffmpeg-source)
+to check the stored files and authenticate the source archive with the
+included detached signature and the pinned release-signing fingerprint.
 
 ## Licensing
 

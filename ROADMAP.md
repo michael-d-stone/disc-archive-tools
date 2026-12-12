@@ -4,6 +4,51 @@ DVD-Video reliability and Blu-ray development can proceed in parallel. Each
 track has its own completion criteria. Coordinate changes that affect both
 tracks, especially receipt and manifest behavior.
 
+## Operations Documentation and Operational Independence — owner validation pending
+
+The [operations manual](docs/ops/README.md) covers installation, day-to-day
+use, verification and restore, troubleshooting, and software maintenance. The
+[validation record](docs/ops/MAINTENANCE.md#validation-record) documents the
+staged Debian 12 audit and the checks still required on a fresh installation
+and on representative media. Review those results before closing this milestone.
+
+### Operational definition of done
+
+For every future feature, review and record each item before marking it done.
+Record when an item does not apply to the change.
+
+- [ ] Document installation and dependency changes.
+- [ ] Document configuration and defaults.
+- [ ] Provide exact operator commands.
+- [ ] Explain expected outputs and exit behavior.
+- [ ] Define verification guarantees and limitations.
+- [ ] Document known failure modes and the evidence used to diagnose them.
+- [ ] Explain recovery and safe resumption.
+- [ ] Complete regression checks and record the results.
+- [ ] Review maintenance and compatibility implications.
+- [ ] Update the README links or summary and the roadmap status as applicable.
+
+### Operational follow-ups
+
+- **Toolchain provenance.** Record the project revision, FFmpeg build identity
+  and options, and dependency versions with new archives. Define how readers
+  handle archives created before those fields exist.
+- **Evidence-preserving rechecks.** Add a mode that writes a report to a
+  separate location and preserves existing receipts and manifests byte for
+  byte. Cover successful, failed, and legacy rechecks.
+- **Alternate FFmpeg installations.** Support selecting and checking a
+  matched FFmpeg and FFprobe pair so an alternate build can be tested without
+  replacing the active default installation.
+- **Archive-wide concurrency and recovery.** Evaluate locking across naming,
+  extraction, gallery publication, and recheck. Define recovery across the
+  MKV-to-receipt publication window and identify abandoned temporary files
+  safely after abrupt interruption.
+- **Fresh-system and media validation.** Complete the
+  [owner-side checks](docs/ops/MAINTENANCE.md#owner-side-acceptance-checks),
+  including both DVD metadata fixtures, a real Blu-ray comparison, and a
+  restore on the intended archive filesystem. Record which sources, media
+  behaviors, and platforms passed.
+
 ## Disc filenames — implemented
 
 DVD titles and Blu-ray playlists use a normalized source-name prefix, with a
@@ -112,6 +157,13 @@ playlists 00000 and 00013 and showed 00801 as a possible duplicate of the
 feature with fewer chapters. A staged recheck verified 00800 by itself.
 Regression coverage includes identical unreadable primary MPLS files with
 divergent readable backups.
+
+Investigate discs with a readable authored inventory that FFmpeg's
+`bluray:` reader rejects with `0 usable playlists`. A synthetic short-only
+source reproduced the open failure in the operations audit. The pinned reader
+requires at least one relevant playlist of three minutes or more before it
+selects the requested playlist. Record real disc examples before changing the
+reader or offering an alternate extraction path.
 
 ### Packet diagnosis — next milestone
 
