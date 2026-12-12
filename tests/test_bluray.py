@@ -303,27 +303,40 @@ class BluRayTests(unittest.TestCase):
         correction = {"method": "mpeg2_presentation", "packets_checked": {"video": 4, "audio": 2},
                       "timestamp_fields_checked": {"video": ["pts_time"], "audio": ["pts_time"]}}
 
-        def ffmpeg(command, log, *args, append=False):
-            with log.open("a" if append else "w") as f:
-                f.write("=== FFmpeg command ===\ndimensions not set\n")
-            return subprocess.CompletedProcess(command, 234)
-
         def recover(source, playlist, streams, correction_base, command, temp, log, name):
             temp.write_bytes(b"checked media")
             return completeness(playlist, media), correction
 
-        inspect = unittest.mock.Mock()
-        fallback = unittest.mock.Mock(side_effect=recover)
-        with patch.dict(globals_, {"probe": lambda path: media, "run_ffmpeg": ffmpeg,
-                                   "recover_mpeg2_presentation": fallback, "check_packet_timestamps": inspect}):
-            self.assertEqual(extract(self.source, self.out, self.identity, {1: playlist}), 0)
-            self.assertEqual(extract(self.source, self.out, self.identity, {1: playlist}), 0)
-            status, report = self.verify({1: playlist})
-        self.assertEqual(status, 0)
-        self.assertEqual(fallback.call_count, 1)
-        self.assertEqual(inspect.call_count, 2)
-        self.assertEqual(inspect.call_args.args[1], correction["packets_checked"])
-        self.assertEqual(report["files"][0]["timestamp_correction"], correction)
+        for failed_probe in (True, False):
+            with self.subTest(failed_probe=failed_probe):
+                self.out = self.root / f"archive-{failed_probe}"
+
+                def ffmpeg(command, log, *args, append=False):
+                    with log.open("a" if append else "w") as f:
+                        f.write("=== FFmpeg command ===\n")
+                        if failed_probe:
+                            f.write("dimensions not set\n")
+                    return subprocess.CompletedProcess(command, 234 if failed_probe else 0)
+
+                inspect = unittest.mock.Mock(side_effect=None if failed_probe else [
+                    module["TimestampDiscontinuity"]("Initial remux DTS discontinuity"), None, None, None,
+                ])
+                compare = unittest.mock.Mock(side_effect=ValueError("video packet 1 differs from the source"))
+                fallback = unittest.mock.Mock(side_effect=recover)
+                with patch.dict(globals_, {"probe": lambda path: media, "run_ffmpeg": ffmpeg,
+                                           "probe_video_clock_reset": lambda *args: None,
+                                           "compare_boundary_packets": compare,
+                                           "recover_mpeg2_presentation": fallback,
+                                           "check_packet_timestamps": inspect}):
+                    self.assertEqual(extract(self.source, self.out, self.identity, {1: playlist}), 0)
+                    self.assertEqual(extract(self.source, self.out, self.identity, {1: playlist}), 0)
+                    status, report = self.verify({1: playlist})
+                self.assertEqual(status, 0)
+                self.assertEqual(fallback.call_count, 1)
+                self.assertEqual(compare.call_count, 0 if failed_probe else 1)
+                self.assertEqual(inspect.call_count, 2 if failed_probe else 4)
+                self.assertEqual(inspect.call_args.args[1], correction["packets_checked"])
+                self.assertEqual(report["files"][0]["timestamp_correction"], correction)
 
     def test_mpeg2_wrap_requires_packet_boundary_and_full_clip_coverage(self):
         playlist = {"duration": 101, "clips": [

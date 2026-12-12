@@ -161,6 +161,10 @@ padding before the authored streams. The MPEG-2 retry now removes
 padding, preserves the opening packets, and checks the stored
 presentation timestamps and the source packet sequence. All five
 passed selected extraction and verification in staging.
+The same retry also recovered 00001 and 00002 after their initial
+forward-wrap remuxes failed packet verification. On 00000, the reader
+exposes only the first 535 bytes of an otherwise readable 768-byte
+audio packet. That failure remains open.
 
 The shared patterns may reflect a common studio authoring workflow or template;
 that is a hypothesis, not an established cause. They do not establish whether

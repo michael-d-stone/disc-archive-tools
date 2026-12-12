@@ -943,18 +943,27 @@ def extract(source, root, identity, playlists, prefix=""):
                             if result.returncode:
                                 raise ValueError(f"Timestamp correction failed ({result.returncode}); see {log}")
                             observed = completeness(playlist, probe(temp))
-                            check_packet_timestamps(temp)
-                            correction["packets_checked"] = compare_boundary_packets(
-                                source, number, temp, streams, correction, input_probe)
-                            if reset is not None:
-                                correction["timestamp_fields_checked"] = {
-                                    kind: list(compared_packet_times(kind, stream, correction))
-                                    for (kind, _), stream in streams.items()
-                                }
-                                if "pts_time" not in correction["timestamp_fields_checked"]["video"]:
-                                    write_log_note(log, "VC-1 in Matroska stores video decode timestamps. "
-                                                   "Independent video presentation timestamps were not compared.")
-                            write_log_note(log, f"Source packet comparison passed: {correction['packets_checked']}")
+                            try:
+                                check_packet_timestamps(temp)
+                                correction["packets_checked"] = compare_boundary_packets(
+                                    source, number, temp, streams, correction, input_probe)
+                            except ValueError as exc:
+                                fallback = mpeg2_wrap_candidate(playlist, streams) if reset is None else None
+                                if fallback is None:
+                                    raise
+                                write_log_note(log, f"Video wrap verification failed: {exc}")
+                                observed, correction = recover_mpeg2_presentation(
+                                    source, playlist, streams, fallback, command, temp, log, name)
+                            else:
+                                if reset is not None:
+                                    correction["timestamp_fields_checked"] = {
+                                        kind: list(compared_packet_times(kind, stream, correction))
+                                        for (kind, _), stream in streams.items()
+                                    }
+                                    if "pts_time" not in correction["timestamp_fields_checked"]["video"]:
+                                        write_log_note(log, "VC-1 in Matroska stores video decode timestamps. "
+                                                       "Independent video presentation timestamps were not compared.")
+                                write_log_note(log, f"Source packet comparison passed: {correction['packets_checked']}")
                     checksum = digest(temp)
                     with temp.open("rb") as handle:
                         os.fsync(handle.fileno())
