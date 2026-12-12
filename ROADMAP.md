@@ -188,6 +188,26 @@ and dynamic stream changes. Test alternate angles, branching, additional
 codecs, and a representative ISO before claiming support. Blu-ray menu
 extraction and interactive navigation remain follow-up work.
 
+### Linked Matroska segments — planned
+
+Add an opt-in recovery path for playlists whose clips require different
+decoder settings. Keep each clip's original packets and decoder settings in
+its own segment inside one MKV. Use ordered chapters to join the authored
+clip ranges on the playlist timeline.
+
+Record each segment's byte range and corresponding source clip range in
+the receipt. Teach the verifier to check every segment's packet payloads,
+order, and stored timestamps against the source. Verify that the ordered
+chapters reference all required segments and reproduce the authored timing.
+Fail verification if a segment is missing, altered, or referenced incorrectly.
+
+Use *Curvy Girls 3* playlist 00000 as the first real-disc test. The staged
+prototype preserved 599 video packets and 750 audio packets, and mpv
+reopened the VC-1 decoder at the switch and decoded all 599 video frames.
+The bundled FFprobe saw only the first segment. Test that the archive
+verifier covers both segments, and document that playback of the full
+playlist requires a player that supports ordered chapters and linked segments.
+
 ## Format backlog
 
 Audio CD, Video CD (VCD), Super Video CD (SVCD), and DVD-Audio are planned.
